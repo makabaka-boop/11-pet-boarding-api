@@ -36,6 +36,16 @@ func datesOverlap(aIn, aOut, bIn, bOut string) bool {
 	return aIn < bOut && bIn < aOut
 }
 
+// feedingPlanDateInRange reports whether executionDate falls within the
+// reservation's stay [checkIn, checkOut], inclusive on both ends. The checkout
+// day is part of the stay (matching room-utilization semantics), so a plan may
+// be scheduled on either the check-in or the check-out day. All inputs are
+// assumed to be validated YYYY-MM-DD dates; lexicographic compare equals date
+// compare for that format.
+func feedingPlanDateInRange(executionDate, checkIn, checkOut string) bool {
+	return executionDate >= checkIn && executionDate <= checkOut
+}
+
 // clampPage normalises pagination parameters into a 1-based page and a size
 // bounded to [1,100].
 func clampPage(page, size int) (int, int) {

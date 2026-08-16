@@ -381,9 +381,9 @@ func TestFeedingPlan_ListAndSummary(t *testing.T) {
 	if _, err := svc.ExecuteFeedingPlan(p2.ID, ExecuteFeedingReq{ExecutedBy: "护理员A"}); err != nil {
 		t.Fatalf("execute p2: %v", err)
 	}
-	// overdue (pending, past date)
+	// overdue (pending, past date within the stay: check-in is dateDays(-1))
 	overdueReq := validFeedingReq()
-	overdueReq.ExecutionDate = dateDays(-2)
+	overdueReq.ExecutionDate = dateDays(-1)
 	if _, err := svc.CreateFeedingPlan(resID, overdueReq); err != nil {
 		t.Fatalf("create overdue plan: %v", err)
 	}
@@ -437,5 +437,179 @@ func TestFeedingPlan_Validation(t *testing.T) {
 	_, err = svc.GetFeedingPlan("nope")
 	if ae, ok := err.(*APIError); !ok || ae.Code != 40400 {
 		t.Fatalf("expected not found, got %v", err)
+	}
+}
+
+// insertFeedingPlanRaw inserts a feeding plan row directly, bypassing
+// CreateFeedingPlan. It is used to seed pre-existing (e.g. legacy invalid) data
+// so statistics can be verified to exclude it, not merely to block future writes.
+func insertFeedingPlanRaw(t *testing.T, svc *Service, reservationID, executionDate, status string) string {
+	t.Helper()
+	id := newID()
+	now := nowTS()
+	if _, err := svc.db.Exec(`INSERT INTO feeding_plans(id,reservation_id,execution_date,time_slot,food_name,amount,assignee,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		id, reservationID, executionDate, "08:00", "干粮", "50g", "护理员A", status, now, now); err != nil {
+		t.Fatalf("insert feeding plan raw: %v", err)
+	}
+	return id
+}
+
+// TestFeedingPlan_CreateRejectsDateOutsideReservationInterval covers failure 1:
+// creating a feeding plan whose execution_date falls before the check-in date or
+// after the check-out date must be rejected. Dates on the stay boundaries are
+// allowed (the stay is inclusive on both ends).
+func TestFeedingPlan_CreateRejectsDateOutsideReservationInterval(t *testing.T) {
+	svc := newTestService(t)
+	resID := seedCheckedInReservation(t, svc) // check_in=dateDays(-1), check_out=dateDays(2)
+	res, err := svc.GetReservation(resID)
+	if err != nil {
+		t.Fatalf("get reservation: %v", err)
+	}
+	// execution_date before check-in -> rejected
+	before := validFeedingReq()
+	before.ExecutionDate = dateDays(-2) // before check_in dateDays(-1)
+	if _, err := svc.CreateFeedingPlan(resID, before); err == nil {
+		t.Fatal("expected error creating plan before check-in date, got nil")
+	} else if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict for plan before check-in, got %v", err)
+	}
+	// execution_date after check-out -> rejected
+	after := validFeedingReq()
+	after.ExecutionDate = dateDays(3) // after check_out dateDays(2)
+	if _, err := svc.CreateFeedingPlan(resID, after); err == nil {
+		t.Fatal("expected error creating plan after check-out date, got nil")
+	} else if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict for plan after check-out, got %v", err)
+	}
+	// execution_date on check-in and check-out boundaries -> allowed
+	onIn := validFeedingReq()
+	onIn.ExecutionDate = res.CheckInDate
+	if _, err := svc.CreateFeedingPlan(resID, onIn); err != nil {
+		t.Fatalf("expected plan on check-in date allowed, got %v", err)
+	}
+	onOut := validFeedingReq()
+	onOut.ExecutionDate = res.CheckOutDate
+	if _, err := svc.CreateFeedingPlan(resID, onOut); err != nil {
+		t.Fatalf("expected plan on check-out date allowed, got %v", err)
+	}
+}
+
+// TestFeedingPlan_UpdateRejectsDateOutsideReservationInterval covers failure 1
+// for the update path: moving a pending plan's execution_date outside the stay
+// must be rejected just like creation.
+func TestFeedingPlan_UpdateRejectsDateOutsideReservationInterval(t *testing.T) {
+	svc := newTestService(t)
+	resID := seedCheckedInReservation(t, svc) // check_in=dateDays(-1), check_out=dateDays(2)
+	fp, err := svc.CreateFeedingPlan(resID, validFeedingReq())
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	// move execution_date before check-in -> rejected
+	before := validFeedingReq()
+	before.ExecutionDate = dateDays(-2)
+	if _, err := svc.UpdateFeedingPlan(fp.ID, before); err == nil {
+		t.Fatal("expected error updating plan to before check-in date, got nil")
+	} else if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict updating to before check-in, got %v", err)
+	}
+	// move execution_date after check-out -> rejected
+	after := validFeedingReq()
+	after.ExecutionDate = dateDays(3)
+	if _, err := svc.UpdateFeedingPlan(fp.ID, after); err == nil {
+		t.Fatal("expected error updating plan to after check-out date, got nil")
+	} else if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict updating to after check-out, got %v", err)
+	}
+	// move within the stay -> allowed
+	inside := validFeedingReq()
+	inside.ExecutionDate = dateDays(1)
+	if _, err := svc.UpdateFeedingPlan(fp.ID, inside); err != nil {
+		t.Fatalf("expected update within stay to succeed, got %v", err)
+	}
+}
+
+// TestFeedingSummary_ExcludesOutOfIntervalPlans covers failure 2: the today
+// pending and overdue statistics must exclude plans whose execution_date falls
+// outside the owning reservation's stay, even when that invalid data already
+// exists in the database. Invalid plans are seeded directly (bypassing creation
+// validation) to verify the statistics themselves exclude them, not merely that
+// future writes are blocked.
+func TestFeedingSummary_ExcludesOutOfIntervalPlans(t *testing.T) {
+	svc := newTestService(t)
+	// A confirmed reservation whose stay does NOT include today (check-in is in
+	// the future). Plans attached to it with execution_date=today or a past date
+	// are outside the stay and therefore invalid.
+	cust, pet, rt, _ := seedCustomerPet(t, svc)
+	fut, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt,
+		CheckInDate: dateDays(5), CheckOutDate: dateDays(8), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("create future reservation: %v", err)
+	}
+	if _, err := svc.ConfirmReservation(fut.ID, ConfirmReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("confirm future reservation: %v", err)
+	}
+	// Invalid pending plan: execution_date=today (before check-in dateDays(5)).
+	insertFeedingPlanRaw(t, svc, fut.ID, today(), PlanStatusPending)
+	// Invalid pending plan: execution_date yesterday (before check-in, and overdue).
+	insertFeedingPlanRaw(t, svc, fut.ID, dateDays(-1), PlanStatusPending)
+
+	// A checked-in reservation whose stay includes today, with valid plans that
+	// MUST still be counted (so the filter is shown not to over-exclude).
+	validRes := seedCheckedInReservation(t, svc) // check_in=dateDays(-1), check_out=dateDays(2)
+	if _, err := svc.CreateFeedingPlan(validRes, validFeedingReq()); err != nil {
+		t.Fatalf("create valid today plan: %v", err)
+	}
+	validOverdue := validFeedingReq()
+	validOverdue.ExecutionDate = dateDays(-1) // within [-1,2] and overdue
+	if _, err := svc.CreateFeedingPlan(validRes, validOverdue); err != nil {
+		t.Fatalf("create valid overdue plan: %v", err)
+	}
+
+	summary, err := svc.FeedingSummary()
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if summary.TodayPending != 1 {
+		t.Fatalf("expected 1 today pending (invalid plan excluded), got %d", summary.TodayPending)
+	}
+	if summary.Overdue != 1 {
+		t.Fatalf("expected 1 overdue (invalid plan excluded), got %d", summary.Overdue)
+	}
+}
+
+// TestFeedingSummary_TodayCompletedByCompletionTime covers failure 3: the
+// "today completed" count must be driven by the actual completion time
+// (completed_at), not the planned execution_date. A plan scheduled for yesterday
+// (overdue) but backfilled/executed today must count toward today's completed.
+func TestFeedingSummary_TodayCompletedByCompletionTime(t *testing.T) {
+	svc := newTestService(t)
+	resID := seedCheckedInReservation(t, svc) // check_in=dateDays(-1), check_out=dateDays(2)
+	// Plan scheduled for yesterday (the check-in day, within the stay) -> overdue.
+	req := validFeedingReq()
+	req.ExecutionDate = dateDays(-1)
+	fp, err := svc.CreateFeedingPlan(resID, req)
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	// Execute it today with an explicit today timestamp.
+	if _, err := svc.ExecuteFeedingPlan(fp.ID, ExecuteFeedingReq{
+		ExecutedBy: "护理员A", CompletedAt: today() + "T08:00:00Z",
+	}); err != nil {
+		t.Fatalf("execute plan: %v", err)
+	}
+	summary, err := svc.FeedingSummary()
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if summary.TodayCompleted != 1 {
+		t.Fatalf("expected 1 today completed (backfilled today), got %d", summary.TodayCompleted)
+	}
+	if summary.TodayPending != 0 {
+		t.Fatalf("expected 0 today pending, got %d", summary.TodayPending)
+	}
+	if summary.Overdue != 0 {
+		t.Fatalf("expected 0 overdue (plan was completed), got %d", summary.Overdue)
 	}
 }

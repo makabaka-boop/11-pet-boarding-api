@@ -59,6 +59,11 @@ func (svc *Service) CreateFeedingPlan(reservationID string, req FeedingPlanReq) 
 	if err := validateFeedingPlan(req, ""); err != nil {
 		return nil, err
 	}
+	// The execution date must fall within the reservation's stay; a plan before
+	// check-in or after check-out is invalid and would pollute daily statistics.
+	if !feedingPlanDateInRange(trimAll(req.ExecutionDate), cur.CheckInDate, cur.CheckOutDate) {
+		return nil, Conflict(fmt.Sprintf("execution_date %s must fall within the reservation stay %s..%s", trimAll(req.ExecutionDate), cur.CheckInDate, cur.CheckOutDate))
+	}
 	now := nowTS()
 	fp := &FeedingPlan{
 		ID: newID(), ReservationID: reservationID,
@@ -145,6 +150,15 @@ func (svc *Service) UpdateFeedingPlan(id string, req FeedingPlanReq) (*FeedingPl
 	}
 	if err := validateFeedingPlan(req, id); err != nil {
 		return nil, err
+	}
+	// Re-check the reservation and require the new execution date to remain
+	// within the stay, so a pending plan cannot be moved outside the interval.
+	resv, err := svc.GetReservation(cur.ReservationID)
+	if err != nil {
+		return nil, err
+	}
+	if !feedingPlanDateInRange(trimAll(req.ExecutionDate), resv.CheckInDate, resv.CheckOutDate) {
+		return nil, Conflict(fmt.Sprintf("execution_date %s must fall within the reservation stay %s..%s", trimAll(req.ExecutionDate), resv.CheckInDate, resv.CheckOutDate))
 	}
 	tx, err := svc.db.Begin()
 	if err != nil {
@@ -277,8 +291,12 @@ func (svc *Service) feedingTransition(id, expected, target, action, details, ope
 	return svc.GetFeedingPlan(id)
 }
 
-// FeedingSummary reports today's pending, today's completed and overdue
-// (pending, execution_date < today) plan counts.
+// FeedingSummary reports today's pending, today's completed and overdue plan
+// counts. Today pending and overdue only count plans whose execution_date falls
+// within the owning reservation's stay, so out-of-interval (invalid) plans never
+// inflate the figures. Today completed is driven by the actual completion time
+// (completed_at), so a plan scheduled for a past day but executed today still
+// counts toward today's completed work.
 func (svc *Service) FeedingSummary() (*FeedingSummary, error) {
 	day := today()
 	s := &FeedingSummary{Date: day}
@@ -290,13 +308,13 @@ func (svc *Service) FeedingSummary() (*FeedingSummary, error) {
 		return n, nil
 	}
 	var err error
-	if s.TodayPending, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND execution_date=?`, PlanStatusPending, day); err != nil {
+	if s.TodayPending, err = count(`SELECT COUNT(*) FROM feeding_plans fp JOIN reservations r ON r.id=fp.reservation_id WHERE fp.deleted_at IS NULL AND fp.status=? AND fp.execution_date=? AND fp.execution_date >= r.check_in_date AND fp.execution_date <= r.check_out_date`, PlanStatusPending, day); err != nil {
 		return nil, err
 	}
-	if s.TodayCompleted, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND execution_date=?`, PlanStatusCompleted, day); err != nil {
+	if s.TodayCompleted, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND date(completed_at)=?`, PlanStatusCompleted, day); err != nil {
 		return nil, err
 	}
-	if s.Overdue, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND execution_date < ?`, PlanStatusPending, day); err != nil {
+	if s.Overdue, err = count(`SELECT COUNT(*) FROM feeding_plans fp JOIN reservations r ON r.id=fp.reservation_id WHERE fp.deleted_at IS NULL AND fp.status=? AND fp.execution_date < ? AND fp.execution_date >= r.check_in_date AND fp.execution_date <= r.check_out_date`, PlanStatusPending, day); err != nil {
 		return nil, err
 	}
 	return s, nil
