@@ -342,6 +342,36 @@ func TestHealthCredentialUniqueNumber(t *testing.T) {
 	}
 }
 
+func TestHealthCredentialOwnerCannotBeChanged(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, _, _ := seedCustomerPet(t, svc)
+	other, err := svc.CreatePet(PetReq{CustomerID: cust, Name: "花花", Breed: "英短"})
+	if err != nil {
+		t.Fatalf("create second pet: %v", err)
+	}
+	hc, err := svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthVaccine, Number: "OWNER-001", Issuer: "市动物医院",
+		IssuedAt: dateDays(-1), ExpiresAt: dateDays(30), Operator: "vet",
+	})
+	if err != nil {
+		t.Fatalf("create health credential: %v", err)
+	}
+	_, err = svc.UpdateHealthCredential(hc.ID, HealthCredentialReq{
+		PetID: other.ID, Type: hc.Type, Number: hc.Number, Issuer: hc.Issuer,
+		IssuedAt: hc.IssuedAt, ExpiresAt: hc.ExpiresAt, Operator: "vet",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict when changing credential owner, got %v", err)
+	}
+	got, err := svc.GetHealthCredential(hc.ID)
+	if err != nil {
+		t.Fatalf("get health credential: %v", err)
+	}
+	if got.PetID != pet {
+		t.Fatalf("credential owner changed: got %s want %s", got.PetID, pet)
+	}
+}
+
 // TestHealthCredentialValidation covers type/date errors.
 func TestHealthCredentialValidation(t *testing.T) {
 	svc := newTestService(t)

@@ -20,19 +20,19 @@ func (svc *Service) CreateReservation(req ReservationReq) (*Reservation, error) 
 		Status: StatusPending, Notes: trimAll(req.Notes), Operator: trimAll(req.Operator),
 		CreatedAt: now, UpdatedAt: now,
 	}
-	// Health credential compliance: the pet must hold at least one active,
-	// valid vaccine / deworming / health_check credential on the check-in day.
-	// The outcome is audited independently so the record survives rejection.
-	ok, detail := petHealthCompliance(svc.db, r.PetID, r.CheckInDate)
-	svc.auditHealthCheck(r.ID, detail, ok, r.Operator)
-	if !ok {
-		return nil, Conflict(detail)
-	}
 	tx, err := svc.db.Begin()
 	if err != nil {
 		return nil, Errf("begin tx: %v", err)
 	}
 	defer tx.Rollback()
+	// Check credentials after opening the write transaction so a concurrent void
+	// cannot be committed between compliance validation and reservation creation.
+	ok, detail := petHealthCompliance(tx, r.PetID, r.CheckInDate)
+	if !ok {
+		_ = tx.Rollback()
+		svc.auditHealthCheck(r.ID, detail, false, r.Operator)
+		return nil, Conflict(detail)
+	}
 	// Re-check pet overlap inside the transaction to avoid races.
 	if err := checkPetOverlap(tx, r.PetID, r.CheckInDate, r.CheckOutDate, r.ID); err != nil {
 		return nil, err
@@ -47,6 +47,9 @@ func (svc *Service) CreateReservation(req ReservationReq) (*Reservation, error) 
 		return nil, Errf("create reservation: %v", err)
 	}
 	if err := audit(tx, "reservation", r.ID, "create", "status="+r.Status, r.Operator); err != nil {
+		return nil, err
+	}
+	if err := audit(tx, "reservation", r.ID, "health_check_passed", detail, r.Operator); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -243,24 +246,18 @@ func (svc *Service) transitionTx(id string, fn func(*Reservation, *sql.Tx) error
 }
 
 // ConfirmReservation moves a reservation from pending to confirmed. The pet's
-// health credential compliance is re-checked on the check-in day and the
-// outcome audited before the transition runs.
+// health credential compliance is re-checked on the check-in day in the same
+// transaction as the status transition.
 func (svc *Service) ConfirmReservation(id string, req ConfirmReq) (*Reservation, error) {
-	cur, err := svc.GetReservation(id)
-	if err != nil {
-		return nil, err
-	}
-	if cur.Status != StatusPending {
-		return nil, Conflict(fmt.Sprintf("cannot confirm reservation in status '%s'", cur.Status))
-	}
-	ok, detail := petHealthCompliance(svc.db, cur.PetID, cur.CheckInDate)
-	svc.auditHealthCheck(cur.ID, detail, ok, req.Operator)
-	if !ok {
-		return nil, Conflict(detail)
-	}
-	return svc.transitionTx(id, func(cur *Reservation, tx *sql.Tx) error {
+	var failedDetail string
+	result, err := svc.transitionTx(id, func(cur *Reservation, tx *sql.Tx) error {
 		if cur.Status != StatusPending {
 			return Conflict(fmt.Sprintf("cannot confirm reservation in status '%s'", cur.Status))
+		}
+		ok, detail := petHealthCompliance(tx, cur.PetID, cur.CheckInDate)
+		if !ok {
+			failedDetail = detail
+			return Conflict(detail)
 		}
 		if err := checkPetOverlap(tx, cur.PetID, cur.CheckInDate, cur.CheckOutDate, cur.ID); err != nil {
 			return err
@@ -268,8 +265,15 @@ func (svc *Service) ConfirmReservation(id string, req ConfirmReq) (*Reservation,
 		if _, err := tx.Exec(`UPDATE reservations SET status=?,updated_at=? WHERE id=?`, StatusConfirmed, nowTS(), cur.ID); err != nil {
 			return Errf("confirm: %v", err)
 		}
-		return audit(tx, "reservation", cur.ID, "confirm", "pending->confirmed", req.Operator)
+		if err := audit(tx, "reservation", cur.ID, "confirm", "pending->confirmed", req.Operator); err != nil {
+			return err
+		}
+		return audit(tx, "reservation", cur.ID, "health_check_passed", detail, req.Operator)
 	})
+	if failedDetail != "" {
+		svc.auditHealthCheck(id, failedDetail, false, req.Operator)
+	}
+	return result, err
 }
 
 // CheckInReservation records the actual check-in time, assigned room and handler.

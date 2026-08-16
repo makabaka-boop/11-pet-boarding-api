@@ -109,10 +109,12 @@ func (svc *Service) UpdateHealthCredential(id string, req HealthCredentialReq) (
 	if cur.Status == HealthVoided {
 		return nil, Conflict("voided health credential cannot be modified")
 	}
-	// pet_id and type are immutable; empty values keep the existing ones.
-	if req.PetID == "" {
-		req.PetID = cur.PetID
+	// A credential's owner is historical identity, not an editable attribute.
+	if owner := trimAll(req.PetID); owner != "" && owner != cur.PetID {
+		return nil, Conflict("health credential pet_id cannot be changed")
 	}
+	req.PetID = cur.PetID
+	// type is immutable; an empty value keeps the existing one.
 	if req.Type == "" {
 		req.Type = cur.Type
 	}
