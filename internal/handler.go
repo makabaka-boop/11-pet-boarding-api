@@ -143,11 +143,21 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/care-records/{id}", func(w http.ResponseWriter, r *http.Request) { getHandler(s, w, r, s.GetCareRecord) })
 	mux.HandleFunc("DELETE /api/care-records/{id}", func(w http.ResponseWriter, r *http.Request) { archiveHandler(s, w, r, s.ArchiveCareRecord) })
 
+	// Feeding plans (iteration 2)
+	mux.HandleFunc("POST /api/reservations/{id}/feeding-plans", func(w http.ResponseWriter, r *http.Request) { createChildHandler(s, w, r, s.CreateFeedingPlan) })
+	mux.HandleFunc("GET /api/reservations/{id}/feeding-plans", h.listReservationFeedingPlans)
+	mux.HandleFunc("GET /api/feeding-plans", h.listFeedingPlans)
+	mux.HandleFunc("GET /api/feeding-plans/{id}", func(w http.ResponseWriter, r *http.Request) { getHandler(s, w, r, s.GetFeedingPlan) })
+	mux.HandleFunc("PUT /api/feeding-plans/{id}", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.UpdateFeedingPlan) })
+	mux.HandleFunc("POST /api/feeding-plans/{id}/execute", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.ExecuteFeedingPlan) })
+	mux.HandleFunc("POST /api/feeding-plans/{id}/cancel", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.CancelFeedingPlan) })
+
 	// Stats
 	mux.HandleFunc("GET /api/stats/today-check-ins", h.todayCheckIns)
 	mux.HandleFunc("GET /api/stats/today-check-outs", h.todayCheckOuts)
 	mux.HandleFunc("GET /api/stats/in-store", h.inStorePets)
 	mux.HandleFunc("GET /api/stats/room-utilization", h.roomUtilization)
+	mux.HandleFunc("GET /api/stats/feeding-summary", h.feedingSummary)
 
 	// Audit
 	mux.HandleFunc("GET /api/audit-logs", h.listAuditLogs)
@@ -215,6 +225,35 @@ func (h *Handler) listCareRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok(w, map[string]any{"items": items, "total": len(items)}, r)
+}
+
+func (h *Handler) listFeedingPlans(w http.ResponseWriter, r *http.Request) {
+	page, err := h.svc.ListFeedingPlans(FeedingPlanFilter{
+		ReservationID: queryStr(r, "reservation_id", ""),
+		Status:        queryStr(r, "status", ""),
+		ExecutionDate: queryStr(r, "execution_date", ""),
+		Assignee:      queryStr(r, "assignee", ""),
+		Overdue:       queryStr(r, "overdue", "") == "true" || queryStr(r, "overdue", "") == "1",
+		Page:          queryInt(r, "page", 1), Size: queryInt(r, "size", 20),
+	})
+	writePage(w, r, page, err)
+}
+
+func (h *Handler) listReservationFeedingPlans(w http.ResponseWriter, r *http.Request) {
+	page, err := h.svc.ListReservationFeedingPlans(r.PathValue("id"), FeedingPlanFilter{
+		Status: queryStr(r, "status", ""),
+		Page:   queryInt(r, "page", 1), Size: queryInt(r, "size", 20),
+	})
+	writePage(w, r, page, err)
+}
+
+func (h *Handler) feedingSummary(w http.ResponseWriter, r *http.Request) {
+	summary, err := h.svc.FeedingSummary()
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	ok(w, summary, r)
 }
 
 func (h *Handler) todayCheckIns(w http.ResponseWriter, r *http.Request) {

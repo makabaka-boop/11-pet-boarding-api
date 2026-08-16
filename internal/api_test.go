@@ -188,3 +188,128 @@ func TestAPI_NotFound(t *testing.T) {
 	ts, _ := newTestServer(t)
 	wantStatus(t, do(t, ts, "GET", "/api/customers/nonexistent", nil), 404)
 }
+
+// TestAPI_FeedingPlans exercises the full feeding-plan HTTP flow: create (only
+// for active reservations), detail, list, execute (once), cancel, modify and
+// the daily summary stats endpoint.
+func TestAPI_FeedingPlans(t *testing.T) {
+	ts, svc := newTestServer(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	// create a pending reservation
+	resp := do(t, ts, "POST", "/api/reservations", map[string]any{
+		"customer_id": cust, "pet_id": pet, "room_type_id": rt, "room_id": room,
+		"check_in_date": dateDays(-1), "check_out_date": dateDays(2), "operator": "desk",
+	})
+	wantStatus(t, resp, 201)
+	resID := data(t, resp)["id"].(string)
+	// plan on a pending reservation -> 409
+	resp = do(t, ts, "POST", "/api/reservations/"+resID+"/feeding-plans", map[string]any{
+		"execution_date": today(), "time_slot": "08:00", "food_name": "干粮", "amount": "50g", "assignee": "护理员A",
+	})
+	wantStatus(t, resp, 409)
+	// confirm + check-in
+	do(t, ts, "POST", "/api/reservations/"+resID+"/confirm", map[string]any{"operator": "mgr"})
+	do(t, ts, "POST", "/api/reservations/"+resID+"/check-in", map[string]any{"room_id": room, "handler": "护理员A", "operator": "mgr"})
+	// create plan -> 201
+	resp = do(t, ts, "POST", "/api/reservations/"+resID+"/feeding-plans", map[string]any{
+		"execution_date": today(), "time_slot": "08:00", "food_name": "干粮", "amount": "50g", "assignee": "护理员A", "operator": "desk",
+	})
+	wantStatus(t, resp, 201)
+	created := data(t, resp)
+	planID := created["id"].(string)
+	if created["status"] != "pending" {
+		t.Fatalf("expected pending plan, got %v", created["status"])
+	}
+	// missing food_name -> 400 validation
+	wantStatus(t, do(t, ts, "POST", "/api/reservations/"+resID+"/feeding-plans", map[string]any{
+		"execution_date": today(), "time_slot": "12:00", "food_name": "",
+	}), 400)
+	// detail
+	resp = do(t, ts, "GET", "/api/feeding-plans/"+planID, nil)
+	wantStatus(t, resp, 200)
+	if data(t, resp)["pet_name"] == "" {
+		t.Fatalf("expected joined pet_name")
+	}
+	// modify plan
+	resp = do(t, ts, "PUT", "/api/feeding-plans/"+planID, map[string]any{
+		"execution_date": today(), "time_slot": "09:00", "food_name": "湿粮", "amount": "30g", "assignee": "护理员B", "operator": "desk",
+	})
+	wantStatus(t, resp, 200)
+	upd := data(t, resp)
+	if upd["time_slot"] != "09:00" {
+		t.Fatalf("expected updated time_slot, got %v", upd["time_slot"])
+	}
+	// execute -> 200 completed
+	resp = do(t, ts, "POST", "/api/feeding-plans/"+planID+"/execute", map[string]any{
+		"executed_by": "护理员A", "remarks": "全部吃完", "operator": "mgr",
+	})
+	wantStatus(t, resp, 200)
+	exec := data(t, resp)
+	if exec["status"] != "completed" || exec["executed_by"] != "护理员A" {
+		t.Fatalf("unexpected executed plan: %v", exec)
+	}
+	// execute again -> 409
+	wantStatus(t, do(t, ts, "POST", "/api/feeding-plans/"+planID+"/execute", map[string]any{"executed_by": "x"}), 409)
+	// modify completed plan -> 409
+	wantStatus(t, do(t, ts, "PUT", "/api/feeding-plans/"+planID, map[string]any{"time_slot": "10:00", "food_name": "干粮"}), 409)
+
+	// a second plan for today, then cancel it
+	resp = do(t, ts, "POST", "/api/reservations/"+resID+"/feeding-plans", map[string]any{
+		"execution_date": today(), "time_slot": "18:00", "food_name": "罐头", "amount": "20g", "assignee": "护理员B", "operator": "desk",
+	})
+	wantStatus(t, resp, 201)
+	plan2 := data(t, resp)["id"].(string)
+	resp = do(t, ts, "POST", "/api/feeding-plans/"+plan2+"/cancel", map[string]any{"reason": "改喂", "operator": "desk"})
+	wantStatus(t, resp, 200)
+	canc := data(t, resp)
+	if canc["status"] != "cancelled" {
+		t.Fatalf("expected cancelled, got %v", canc["status"])
+	}
+
+	// list by reservation returns both plans
+	resp = do(t, ts, "GET", "/api/reservations/"+resID+"/feeding-plans?page=1&size=20", nil)
+	wantStatus(t, resp, 200)
+	byRes := data(t, resp)
+	if byRes["total"].(float64) != 2 {
+		t.Fatalf("expected 2 plans, got %v", byRes["total"])
+	}
+
+	// global list filtered by status=completed
+	resp = do(t, ts, "GET", "/api/feeding-plans?status=completed&page=1&size=20", nil)
+	wantStatus(t, resp, 200)
+	completedList := data(t, resp)
+	if completedList["total"].(float64) != 1 {
+		t.Fatalf("expected 1 completed, got %v", completedList["total"])
+	}
+
+	// feeding summary stats
+	resp = do(t, ts, "GET", "/api/stats/feeding-summary", nil)
+	wantStatus(t, resp, 200)
+	d := data(t, resp)
+	if d["today_completed"].(float64) != 1 {
+		t.Fatalf("expected 1 today completed, got %v", d["today_completed"])
+	}
+	if d["today_pending"].(float64) != 0 {
+		t.Fatalf("expected 0 today pending, got %v", d["today_pending"])
+	}
+
+	// audit logs for the feeding plan
+	resp = do(t, ts, "GET", "/api/audit-logs?entity_type=feeding_plan&entity_id="+planID, nil)
+	if data(t, resp)["total"].(float64) < 2 {
+		t.Fatalf("expected >=2 audit entries for plan")
+	}
+}
+
+func TestAPI_FeedingPlan_ExecuteAfterCheckout(t *testing.T) {
+	ts, svc := newTestServer(t)
+	resID := seedCheckedInReservation(t, svc)
+	resp := do(t, ts, "POST", "/api/reservations/"+resID+"/feeding-plans", map[string]any{
+		"execution_date": today(), "time_slot": "08:00", "food_name": "干粮", "amount": "50g", "assignee": "护理员A", "operator": "desk",
+	})
+	wantStatus(t, resp, 201)
+	planID := data(t, resp)["id"].(string)
+	// check-out the reservation (terminal)
+	do(t, ts, "POST", "/api/reservations/"+resID+"/check-out", map[string]any{"health_notes": "健康", "operator": "mgr"})
+	// executing the plan now must be rejected (checked_out reservation)
+	wantStatus(t, do(t, ts, "POST", "/api/feeding-plans/"+planID+"/execute", map[string]any{"executed_by": "护理员A"}), 409)
+}

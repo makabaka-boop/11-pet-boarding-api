@@ -204,5 +204,62 @@ type CareRecordReq struct {
 	RecordedAt string `json:"recorded_at"`
 }
 
+// ---------- Feeding plans (iteration 2) ----------
+
+// Feeding plan status values. A plan starts as pending, becomes completed once
+// executed, or cancelled if abandoned. completed/cancelled are terminal.
+const (
+	PlanStatusPending   = "pending"
+	PlanStatusCompleted = "completed"
+	PlanStatusCancelled = "cancelled"
+)
+
+// FeedingPlan is a daily feeding schedule entry attached to a reservation.
+type FeedingPlan struct {
+	ID            string `json:"id"`
+	ReservationID string `json:"reservation_id"`
+	ExecutionDate string `json:"execution_date"` // YYYY-MM-DD
+	TimeSlot      string `json:"time_slot"`      // free-form, e.g. "08:00" / "morning"
+	FoodName      string `json:"food_name"`
+	Amount        string `json:"amount,omitempty"`
+	Notes         string `json:"notes,omitempty"`
+	Assignee      string `json:"assignee,omitempty"`
+	Status        string `json:"status"` // pending | completed | cancelled
+	CompletedAt   string `json:"completed_at,omitempty"`
+	ExecutedBy    string `json:"executed_by,omitempty"`
+	Remarks       string `json:"remarks,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+	DeletedAt     string `json:"deleted_at,omitempty"`
+	// Joined fields for list responses.
+	PetName      string `json:"pet_name,omitempty"`
+	CustomerName string `json:"customer_name,omitempty"`
+}
+
+// FeedingPlanReq is the create/update DTO for a feeding plan.
+type FeedingPlanReq struct {
+	ExecutionDate string `json:"execution_date"`
+	TimeSlot      string `json:"time_slot"`
+	FoodName      string `json:"food_name"`
+	Amount        string `json:"amount"`
+	Notes         string `json:"notes"`
+	Assignee      string `json:"assignee"`
+	Operator      string `json:"operator"`
+}
+
+// ExecuteFeedingReq records the actual execution of a feeding plan.
+type ExecuteFeedingReq struct {
+	ExecutedBy  string `json:"executed_by"`
+	Remarks     string `json:"remarks"`
+	CompletedAt string `json:"completed_at"` // optional RFC3339; defaults to now
+	Operator    string `json:"operator"`
+}
+
+// CancelFeedingReq cancels a pending feeding plan.
+type CancelFeedingReq struct {
+	Reason   string `json:"reason"`
+	Operator string `json:"operator"`
+}
+
 // trimAll is a small helper used by handlers to normalise string input.
 func trimAll(s string) string { return strings.TrimSpace(s) }

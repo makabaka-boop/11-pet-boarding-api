@@ -60,8 +60,18 @@ func (s *Store) Close() error { return s.db.Close() }
 // DB exposes the underlying connection for transactional service methods.
 func (s *Store) DB() *sql.DB { return s.db }
 
-const schema = `
-CREATE TABLE IF NOT EXISTS customers (
+// migrations is the ordered, idempotent list of schema migration steps applied
+// on every Open(). Each step uses CREATE ... IF NOT EXISTS / additive ALTERs so
+// it is safe to re-run on both fresh and pre-existing databases — this is the
+// service's automatic migration mechanism. Applied versions are recorded in
+// schema_migrations so future steps can be added without touching earlier ones.
+var migrations = []struct {
+	version int
+	name    string
+	stmts   []string
+}{
+	{1, "base schema", []string{
+		`CREATE TABLE IF NOT EXISTS customers (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   phone TEXT NOT NULL,
@@ -71,8 +81,8 @@ CREATE TABLE IF NOT EXISTS customers (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
-);
-CREATE TABLE IF NOT EXISTS pets (
+)`,
+		`CREATE TABLE IF NOT EXISTS pets (
   id TEXT PRIMARY KEY,
   customer_id TEXT NOT NULL REFERENCES customers(id),
   name TEXT NOT NULL,
@@ -86,8 +96,8 @@ CREATE TABLE IF NOT EXISTS pets (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
-);
-CREATE TABLE IF NOT EXISTS room_types (
+)`,
+		`CREATE TABLE IF NOT EXISTS room_types (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
@@ -97,8 +107,8 @@ CREATE TABLE IF NOT EXISTS room_types (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
-);
-CREATE TABLE IF NOT EXISTS rooms (
+)`,
+		`CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY,
   room_type_id TEXT NOT NULL REFERENCES room_types(id),
   name TEXT NOT NULL,
@@ -106,8 +116,8 @@ CREATE TABLE IF NOT EXISTS rooms (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
-);
-CREATE TABLE IF NOT EXISTS reservations (
+)`,
+		`CREATE TABLE IF NOT EXISTS reservations (
   id TEXT PRIMARY KEY,
   customer_id TEXT NOT NULL REFERENCES customers(id),
   pet_id TEXT NOT NULL REFERENCES pets(id),
@@ -126,8 +136,8 @@ CREATE TABLE IF NOT EXISTS reservations (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
-);
-CREATE TABLE IF NOT EXISTS care_records (
+)`,
+		`CREATE TABLE IF NOT EXISTS care_records (
   id TEXT PRIMARY KEY,
   reservation_id TEXT NOT NULL REFERENCES reservations(id),
   pet_id TEXT NOT NULL REFERENCES pets(id),
@@ -138,8 +148,8 @@ CREATE TABLE IF NOT EXISTS care_records (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   deleted_at TEXT
-);
-CREATE TABLE IF NOT EXISTS audit_logs (
+)`,
+		`CREATE TABLE IF NOT EXISTS audit_logs (
   id TEXT PRIMARY KEY,
   entity_type TEXT NOT NULL,
   entity_id TEXT NOT NULL,
@@ -147,17 +157,66 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   details TEXT NOT NULL DEFAULT '',
   operator TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_reservations_pet ON reservations(pet_id, status);
-CREATE INDEX IF NOT EXISTS idx_reservations_room ON reservations(room_id, status);
-CREATE INDEX IF NOT EXISTS idx_reservations_dates ON reservations(check_in_date, check_out_date);
-CREATE INDEX IF NOT EXISTS idx_care_res ON care_records(reservation_id);
-CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id);
-`
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_reservations_pet ON reservations(pet_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_reservations_room ON reservations(room_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_reservations_dates ON reservations(check_in_date, check_out_date)`,
+		`CREATE INDEX IF NOT EXISTS idx_care_res ON care_records(reservation_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id)`,
+	}},
+	{2, "feeding plans", []string{
+		`CREATE TABLE IF NOT EXISTS feeding_plans (
+  id TEXT PRIMARY KEY,
+  reservation_id TEXT NOT NULL REFERENCES reservations(id),
+  execution_date TEXT NOT NULL,
+  time_slot TEXT NOT NULL,
+  food_name TEXT NOT NULL,
+  amount TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  assignee TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  completed_at TEXT NOT NULL DEFAULT '',
+  executed_by TEXT NOT NULL DEFAULT '',
+  remarks TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_feeding_res ON feeding_plans(reservation_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_feeding_status ON feeding_plans(status, execution_date)`,
+	}},
+}
 
+// migrate applies every pending migration step in order, recording each applied
+// version in schema_migrations. Statements are idempotent (CREATE ... IF NOT
+// EXISTS) so running against an existing iteration-1 database safely adds the
+// new feeding_plans table without recreating anything.
 func (s *Store) migrate() error {
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+)`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+	for _, m := range migrations {
+		var applied int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version=?`, m.version).Scan(&applied); err != nil {
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+		if applied > 0 {
+			continue
+		}
+		for _, stmt := range m.stmts {
+			if _, err := s.db.Exec(stmt); err != nil {
+				return fmt.Errorf("migration %d (%s): %w", m.version, m.name, err)
+			}
+		}
+		if _, err := s.db.Exec(`INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)`, m.version, m.name, nowTS()); err != nil {
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+	}
+	return nil
 }
 
 // seed inserts a few sample room types (and rooms) the first time the

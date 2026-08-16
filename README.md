@@ -38,6 +38,7 @@
 │   ├── service_rooms.go         # 房型/房位业务逻辑
 │   ├── service_reservations.go  # 预约与确认/入住/离店/取消（事务）
 │   ├── service_care.go          # 护理记录与审计日志
+│   ├── service_feeding.go       # 喂养计划与执行记录（迭代二）
 │   ├── service_stats.go         # 统计接口
 │   ├── service_test.go          # 基础单元测试
 │   └── api_test.go              # 关键流程接口测试（httptest）
@@ -143,10 +144,18 @@ go test ./...
 | GET    | `/api/reservations/{id}/care-records`         | 预约的护理记录列表       |
 | GET    | `/api/care-records/{id}`                      | 护理记录详情             |
 | DELETE | `/api/care-records/{id}`                      | 归档护理记录             |
+| POST   | `/api/reservations/{id}/feeding-plans`        | 新增喂养计划（预约需 confirmed/checked_in） |
+| GET    | `/api/reservations/{id}/feeding-plans`        | 按预约查看计划（status,page,size） |
+| GET    | `/api/feeding-plans`                          | 分页查询（reservation_id,status,execution_date,assignee,overdue） |
+| GET    | `/api/feeding-plans/{id}`                     | 计划详情                 |
+| PUT    | `/api/feeding-plans/{id}`                     | 修改计划（仅 pending 可改） |
+| POST   | `/api/feeding-plans/{id}/execute`             | 执行计划（completed_at/executed_by/remarks，只能完成一次） |
+| POST   | `/api/feeding-plans/{id}/cancel`              | 取消计划（status→cancelled） |
 | GET    | `/api/stats/today-check-ins`                  | 今日入住                 |
 | GET    | `/api/stats/today-check-outs`                 | 今日离店                 |
 | GET    | `/api/stats/in-store`                         | 当前在店宠物             |
 | GET    | `/api/stats/room-utilization?days=7`          | 近七日房位利用率         |
+| GET    | `/api/stats/feeding-summary`                  | 喂养计划统计（今日待执行/已完成/逾期） |
 | GET    | `/api/audit-logs`                             | 审计日志（entity_type,entity_id） |
 
 ## 业务规则说明
@@ -157,8 +166,16 @@ go test ./...
 - **离店**：必须补全实际离店时间与健康备注；房位置回 `available`；已离店不得再变更状态。
 - **取消**：必须填写原因；若处于入住中则同步释放房位。
 - **护理记录**：类型为 feeding/cleaning/medication/observation；记录时间不得晚于当前时间；类型为 medication 时内容不得为空。
-- **事务**：预约确认、入住、离店及房位占用变化均在一个数据库事务内完成，配合重叠检查避免重复入住与日期冲突。
-- **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约的状态变化均写入 `audit_logs` 并记录操作者。
+- **喂养计划（迭代二）**：护理人员可针对 `confirmed` 或 `checked_in` 预约创建每日喂养计划（`reservation_id`、`execution_date`、`time_slot`、`food_name`、`amount`、`notes`、`assignee`）。计划状态为 `pending`（待执行）/ `completed`（已完成）/ `cancelled`（已取消）。
+  - 执行时记录 `completed_at`、`executed_by`、`remarks`；**同一计划只能完成一次**（事务内 `UPDATE ... WHERE status='pending'` 原子更新）。
+  - **执行时间不得早于计划日期**：`completed_at` 必须 ≥ `execution_date` 当日零点，未来日期的计划不能提前执行。
+  - `cancelled` 或 `checked_out` 预约不得新增执行记录（执行时校验预约仍为 `confirmed`/`checked_in`）。
+  - **修改计划不能覆盖已完成的历史记录**：`completed`/`cancelled` 计划不可修改，执行字段（`completed_at`/`executed_by`/`remarks`）仅由执行动作写入。
+  - 提供今日待执行、今日已完成、逾期未执行统计（`GET /api/stats/feeding-summary`）。
+  - 计划状态变化（创建/修改/执行/取消）均写入 `audit_logs`，并记录操作者。
+- **事务**：预约确认、入住、离店、房位占用变化，以及喂养计划的状态更新与执行写入均在一个数据库事务内完成，避免重复完成与状态冲突。
+- **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约与喂养计划的状态变化均写入 `audit_logs` 并记录操作者。
+- **自动迁移**：启动时按版本号顺序应用幂等迁移步骤（`CREATE ... IF NOT EXISTS`），并在 `schema_migrations` 记录已应用版本；对已存在的迭代一数据库会自动补建 `feeding_plans` 表，不重建既有对象。
 - **请求日志**：每条请求输出一条 JSON 结构化日志（method/path/status/duration_ms/request_id/remote）。
 
 ## curl 示例
@@ -214,6 +231,51 @@ curl -s -X POST http://localhost:8116/api/reservations/<RES_ID>/care-records \
 curl -s -X POST http://localhost:8116/api/reservations/<RES_ID>/care-records \
   -H 'Content-Type: application/json' \
   -d '{"type":"medication","content":"","recorded_by":"护理员A","recorded_at":"2026-09-01T09:00:00Z"}'
+
+# —— 喂养计划（迭代二，预约需已确认或已入住）——
+
+# 创建每日喂养计划
+curl -s -X POST http://localhost:8116/api/reservations/<RES_ID>/feeding-plans \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "execution_date":"2026-09-01","time_slot":"08:00","food_name":"干粮","amount":"50g",
+    "assignee":"护理员A","operator":"desk"
+  }'
+
+# 计划详情
+curl -s http://localhost:8116/api/feeding-plans/<PLAN_ID>
+
+# 修改计划（仅待执行状态可改；已完成/已取消不可改）
+curl -s -X PUT http://localhost:8116/api/feeding-plans/<PLAN_ID> \
+  -H 'Content-Type: application/json' \
+  -d '{"execution_date":"2026-09-01","time_slot":"09:00","food_name":"湿粮","amount":"30g","assignee":"护理员B","operator":"desk"}'
+
+# 执行计划（记录 completed_at/executed_by/remarks，同一计划只能完成一次）
+curl -s -X POST http://localhost:8116/api/feeding-plans/<PLAN_ID>/execute \
+  -H 'Content-Type: application/json' \
+  -d '{"executed_by":"护理员A","remarks":"全部吃完","operator":"mgr"}'
+
+# 执行时间不得早于计划日期（如下例早于计划日会被拒绝）
+curl -s -X POST http://localhost:8116/api/feeding-plans/<PLAN_ID>/execute \
+  -H 'Content-Type: application/json' \
+  -d '{"executed_by":"护理员A","completed_at":"2026-08-31T08:00:00Z"}'
+
+# 取消计划
+curl -s -X POST http://localhost:8116/api/feeding-plans/<PLAN_ID>/cancel \
+  -H 'Content-Type: application/json' -d '{"reason":"改喂","operator":"desk"}'
+
+# 按预约查看计划
+curl -s 'http://localhost:8116/api/reservations/<RES_ID>/feeding-plans?page=1&size=20'
+
+# 分页查询喂养计划（支持 status / execution_date / assignee / overdue）
+curl -s 'http://localhost:8116/api/feeding-plans?status=pending&execution_date=2026-09-01&page=1&size=20'
+curl -s 'http://localhost:8116/api/feeding-plans?overdue=true&page=1&size=20'
+
+# 喂养计划统计：今日待执行 / 今日已完成 / 逾期未执行
+curl -s http://localhost:8116/api/stats/feeding-summary
+
+# 喂养计划状态变化审计
+curl -s 'http://localhost:8116/api/audit-logs?entity_type=feeding_plan&entity_id=<PLAN_ID>'
 
 # 离店（必须补全健康备注）
 curl -s -X POST http://localhost:8116/api/reservations/<RES_ID>/check-out \
