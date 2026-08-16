@@ -59,6 +59,9 @@ func (svc *Service) CreateFeedingPlan(reservationID string, req FeedingPlanReq) 
 	if err := validateFeedingPlan(req, ""); err != nil {
 		return nil, err
 	}
+	if err := validateFeedingPlanDate(req.ExecutionDate, cur); err != nil {
+		return nil, err
+	}
 	now := nowTS()
 	fp := &FeedingPlan{
 		ID: newID(), ReservationID: reservationID,
@@ -144,6 +147,13 @@ func (svc *Service) UpdateFeedingPlan(id string, req FeedingPlanReq) (*FeedingPl
 		return nil, Conflict(fmt.Sprintf("cannot modify a feeding plan in status '%s'", cur.Status))
 	}
 	if err := validateFeedingPlan(req, id); err != nil {
+		return nil, err
+	}
+	reservation, err := svc.GetReservation(cur.ReservationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateFeedingPlanDate(req.ExecutionDate, reservation); err != nil {
 		return nil, err
 	}
 	tx, err := svc.db.Begin()
@@ -277,8 +287,8 @@ func (svc *Service) feedingTransition(id, expected, target, action, details, ope
 	return svc.GetFeedingPlan(id)
 }
 
-// FeedingSummary reports today's pending, today's completed and overdue
-// (pending, execution_date < today) plan counts.
+// FeedingSummary reports today's pending, plans actually completed today and
+// overdue (pending, execution_date < today) plan counts.
 func (svc *Service) FeedingSummary() (*FeedingSummary, error) {
 	day := today()
 	s := &FeedingSummary{Date: day}
@@ -290,13 +300,19 @@ func (svc *Service) FeedingSummary() (*FeedingSummary, error) {
 		return n, nil
 	}
 	var err error
-	if s.TodayPending, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND execution_date=?`, PlanStatusPending, day); err != nil {
+	if s.TodayPending, err = count(`SELECT COUNT(*) FROM feeding_plans fp
+		JOIN reservations r ON r.id=fp.reservation_id
+		WHERE fp.deleted_at IS NULL AND fp.status=? AND fp.execution_date=?
+		AND fp.execution_date>=r.check_in_date AND fp.execution_date<=r.check_out_date`, PlanStatusPending, day); err != nil {
 		return nil, err
 	}
-	if s.TodayCompleted, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND execution_date=?`, PlanStatusCompleted, day); err != nil {
+	if s.TodayCompleted, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND date(completed_at)=?`, PlanStatusCompleted, day); err != nil {
 		return nil, err
 	}
-	if s.Overdue, err = count(`SELECT COUNT(*) FROM feeding_plans WHERE deleted_at IS NULL AND status=? AND execution_date < ?`, PlanStatusPending, day); err != nil {
+	if s.Overdue, err = count(`SELECT COUNT(*) FROM feeding_plans fp
+		JOIN reservations r ON r.id=fp.reservation_id
+		WHERE fp.deleted_at IS NULL AND fp.status=? AND fp.execution_date < ?
+		AND fp.execution_date>=r.check_in_date AND fp.execution_date<=r.check_out_date`, PlanStatusPending, day); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -330,6 +346,17 @@ func validateFeedingPlan(req FeedingPlanReq, _ string) error {
 	return nil
 }
 
+func validateFeedingPlanDate(executionDate string, reservation *Reservation) error {
+	d := trimAll(executionDate)
+	if d < reservation.CheckInDate || d > reservation.CheckOutDate {
+		return ValidationError([]FieldError{{
+			Field:   "execution_date",
+			Message: fmt.Sprintf("execution_date must be between reservation check_in_date %s and check_out_date %s", reservation.CheckInDate, reservation.CheckOutDate),
+		}})
+	}
+	return nil
+}
+
 // buildFeedingWhere assembles the WHERE clause + args for a feeding plan query,
 // honouring the optional overdue filter.
 func buildFeedingWhere(f FeedingPlanFilter, alias string) ([]string, []any) {
@@ -351,7 +378,11 @@ func buildFeedingWhere(f FeedingPlanFilter, alias string) ([]string, []any) {
 		args = append(args, f.Assignee)
 	}
 	if f.Overdue {
-		where = append(where, alias+".status=?", alias+".execution_date < ?")
+		where = append(where, alias+".status=?", alias+".execution_date < ?",
+			`EXISTS (SELECT 1 FROM reservations overdue_reservation
+			WHERE overdue_reservation.id=`+alias+`.reservation_id
+			AND `+alias+`.execution_date>=overdue_reservation.check_in_date
+			AND `+alias+`.execution_date<=overdue_reservation.check_out_date)`)
 		args = append(args, PlanStatusPending, today())
 	}
 	return where, args

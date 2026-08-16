@@ -296,6 +296,47 @@ func TestFeedingPlan_CreateAndExecute(t *testing.T) {
 	}
 }
 
+func TestFeedingPlan_DateMustBeWithinReservation(t *testing.T) {
+	svc := newTestService(t)
+	resID := seedCheckedInReservation(t, svc)
+
+	before := validFeedingReq()
+	before.ExecutionDate = dateDays(-2)
+	if _, err := svc.CreateFeedingPlan(resID, before); err == nil {
+		t.Fatal("expected plan before check-in to be rejected")
+	}
+	after := validFeedingReq()
+	after.ExecutionDate = dateDays(3)
+	if _, err := svc.CreateFeedingPlan(resID, after); err == nil {
+		t.Fatal("expected plan after check-out to be rejected")
+	}
+
+	checkIn := validFeedingReq()
+	checkIn.ExecutionDate = dateDays(-1)
+	plan, err := svc.CreateFeedingPlan(resID, checkIn)
+	if err != nil {
+		t.Fatalf("expected check-in boundary to be allowed: %v", err)
+	}
+	checkOut := validFeedingReq()
+	checkOut.ExecutionDate = dateDays(2)
+	if _, err := svc.CreateFeedingPlan(resID, checkOut); err != nil {
+		t.Fatalf("expected check-out boundary to be allowed: %v", err)
+	}
+
+	update := validFeedingReq()
+	update.ExecutionDate = dateDays(3)
+	if _, err := svc.UpdateFeedingPlan(plan.ID, update); err == nil {
+		t.Fatal("expected update outside reservation dates to be rejected")
+	}
+	stored, err := svc.GetFeedingPlan(plan.ID)
+	if err != nil {
+		t.Fatalf("get plan after rejected update: %v", err)
+	}
+	if stored.ExecutionDate != dateDays(-1) {
+		t.Fatalf("rejected update changed execution date to %s", stored.ExecutionDate)
+	}
+}
+
 func TestFeedingPlan_ExecuteBeforePlanDateRejected(t *testing.T) {
 	svc := newTestService(t)
 	resID := seedCheckedInReservation(t, svc)
@@ -381,11 +422,21 @@ func TestFeedingPlan_ListAndSummary(t *testing.T) {
 	if _, err := svc.ExecuteFeedingPlan(p2.ID, ExecuteFeedingReq{ExecutedBy: "护理员A"}); err != nil {
 		t.Fatalf("execute p2: %v", err)
 	}
-	// overdue (pending, past date)
+	// overdue (pending, yesterday, still within the stay)
 	overdueReq := validFeedingReq()
-	overdueReq.ExecutionDate = dateDays(-2)
+	overdueReq.ExecutionDate = dateDays(-1)
 	if _, err := svc.CreateFeedingPlan(resID, overdueReq); err != nil {
 		t.Fatalf("create overdue plan: %v", err)
+	}
+	// Yesterday's overdue plan completed today counts toward today's actual work.
+	catchUpReq := validFeedingReq()
+	catchUpReq.ExecutionDate = dateDays(-1)
+	catchUp, err := svc.CreateFeedingPlan(resID, catchUpReq)
+	if err != nil {
+		t.Fatalf("create catch-up plan: %v", err)
+	}
+	if _, err := svc.ExecuteFeedingPlan(catchUp.ID, ExecuteFeedingReq{ExecutedBy: "护理员B"}); err != nil {
+		t.Fatalf("execute catch-up plan: %v", err)
 	}
 	// summary
 	summary, err := svc.FeedingSummary()
@@ -395,8 +446,8 @@ func TestFeedingPlan_ListAndSummary(t *testing.T) {
 	if summary.TodayPending != 1 {
 		t.Fatalf("expected 1 today pending, got %d", summary.TodayPending)
 	}
-	if summary.TodayCompleted != 1 {
-		t.Fatalf("expected 1 today completed, got %d", summary.TodayCompleted)
+	if summary.TodayCompleted != 2 {
+		t.Fatalf("expected 2 actually completed today, got %d", summary.TodayCompleted)
 	}
 	if summary.Overdue != 1 {
 		t.Fatalf("expected 1 overdue, got %d", summary.Overdue)
@@ -406,8 +457,8 @@ func TestFeedingPlan_ListAndSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list by reservation: %v", err)
 	}
-	if page.Total != 3 {
-		t.Fatalf("expected 3 plans for reservation, got %d", page.Total)
+	if page.Total != 4 {
+		t.Fatalf("expected 4 plans for reservation, got %d", page.Total)
 	}
 	// list overdue filter
 	op, err := svc.ListFeedingPlans(FeedingPlanFilter{Overdue: true, Page: 1, Size: 20})

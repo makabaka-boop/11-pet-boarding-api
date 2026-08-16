@@ -167,11 +167,12 @@ go test ./...
 - **取消**：必须填写原因；若处于入住中则同步释放房位。
 - **护理记录**：类型为 feeding/cleaning/medication/observation；记录时间不得晚于当前时间；类型为 medication 时内容不得为空。
 - **喂养计划（迭代二）**：护理人员可针对 `confirmed` 或 `checked_in` 预约创建每日喂养计划（`reservation_id`、`execution_date`、`time_slot`、`food_name`、`amount`、`notes`、`assignee`）。计划状态为 `pending`（待执行）/ `completed`（已完成）/ `cancelled`（已取消）。
+  - `execution_date` 必须在预约入住日至离店日（含首尾日期）范围内，创建与修改计划时均会校验。
   - 执行时记录 `completed_at`、`executed_by`、`remarks`；**同一计划只能完成一次**（事务内 `UPDATE ... WHERE status='pending'` 原子更新）。
   - **执行时间不得早于计划日期**：`completed_at` 必须 ≥ `execution_date` 当日零点，未来日期的计划不能提前执行。
   - `cancelled` 或 `checked_out` 预约不得新增执行记录（执行时校验预约仍为 `confirmed`/`checked_in`）。
   - **修改计划不能覆盖已完成的历史记录**：`completed`/`cancelled` 计划不可修改，执行字段（`completed_at`/`executed_by`/`remarks`）仅由执行动作写入。
-  - 提供今日待执行、今日已完成、逾期未执行统计（`GET /api/stats/feeding-summary`）。
+  - 提供今日待执行、今日已完成、逾期未执行统计（`GET /api/stats/feeding-summary`）；今日已完成按实际 `completed_at` 计算。
   - 计划状态变化（创建/修改/执行/取消）均写入 `audit_logs`，并记录操作者。
 - **事务**：预约确认、入住、离店、房位占用变化，以及喂养计划的状态更新与执行写入均在一个数据库事务内完成，避免重复完成与状态冲突。
 - **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约与喂养计划的状态变化均写入 `audit_logs` 并记录操作者。
