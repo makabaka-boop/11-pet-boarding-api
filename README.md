@@ -172,12 +172,12 @@ go test ./...
 - **房位维护单**：基于现有房型/房位创建维护单，字段 `room_id`、`maintenance_type`（cleaning/disinfection/repair）、`planned_start`、`planned_end`、`assignee`、`description`、`status`、`completion_notes`；状态机 `scheduled`（待开始）→ `in_progress`（进行中）→ `completed`（已完成），任意非终态可 `cancelled`（取消）。
   - 时间使用 RFC3339，`planned_end` 必须晚于 `planned_start`。
   - 维护时间段不得与该房位 `confirmed` 或 `checked_in` 预约重叠（按入住日到离店日区间判断，离店日为离店当天、房间当日可用）。
-  - 开始维护：在单个事务内将维护单置 `in_progress`、房位置 `maintenance` 并写 `audit_logs`；开始前重新校验与预约的重叠。
+  - 开始维护：在单个事务内将维护单置 `in_progress`、房位置 `maintenance` 并写 `audit_logs`；开始前重新校验房位当前未被占用，且维护时间窗不与预约重叠。
   - 预约确认及入住分配房位时也会反向校验 `scheduled`/`in_progress` 维护安排，防止先建维护单后确认预约形成重叠。
   - 完成或取消：在事务内更新维护单、记录审计，并恢复房位 `available`；但若该房位仍有其他进行中的维护则保持 `maintenance`，且不影响未来 `scheduled` 维护安排。
   - 修改维护单仅在 `scheduled` 时允许，需重新校验重叠；`in_progress` 与终态不可改。
   - 处于维护中（房位 `status=maintenance`）的房位不能办理入住；维护开始前会重新校验与 `confirmed`/`checked_in` 预约的重叠，确保维护进行期间不与在店宠物冲突。
-  - 新增今日维护列表、维护统计与待完成数量统计接口。
+  - 新增今日维护列表、维护统计与待完成数量统计接口；今日维护按计划时间窗与今日是否相交筛选。
 - **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约与维护单的状态变化均写入 `audit_logs` 并记录操作者。
 - **请求日志**：每条请求输出一条 JSON 结构化日志（method/path/status/duration_ms/request_id/remote）。
 

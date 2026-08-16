@@ -393,6 +393,56 @@ func TestMaintenanceStartBlockedByCheckedInReservation(t *testing.T) {
 	}
 }
 
+func TestMaintenanceEarlyStartBlockedWhileRoomOccupied(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	maintenance, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(5, 8), PlannedEnd: dateRFC(5, 10), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create future maintenance: %v", err)
+	}
+	reservation, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room,
+		CheckInDate: dateDays(1), CheckOutDate: dateDays(3), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("create reservation: %v", err)
+	}
+	if _, err := svc.ConfirmReservation(reservation.ID, ConfirmReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("confirm reservation: %v", err)
+	}
+	if _, err := svc.CheckInReservation(reservation.ID, CheckInReq{RoomID: room, Handler: "护理员A", Operator: "mgr"}); err != nil {
+		t.Fatalf("check in reservation: %v", err)
+	}
+
+	if _, err := svc.StartMaintenance(maintenance.ID, MaintenanceActionReq{Operator: "mgr"}); err == nil {
+		t.Fatal("expected early maintenance start to fail while room is occupied")
+	}
+	gotMaintenance, err := svc.GetMaintenance(maintenance.ID)
+	if err != nil {
+		t.Fatalf("get maintenance: %v", err)
+	}
+	if gotMaintenance.Status != MaintScheduled {
+		t.Fatalf("expected maintenance to remain scheduled, got %s", gotMaintenance.Status)
+	}
+	gotRoom, err := svc.GetRoom(room)
+	if err != nil {
+		t.Fatalf("get room: %v", err)
+	}
+	if gotRoom.Status != "occupied" {
+		t.Fatalf("expected room to remain occupied, got %s", gotRoom.Status)
+	}
+	gotReservation, err := svc.GetReservation(reservation.ID)
+	if err != nil {
+		t.Fatalf("get reservation: %v", err)
+	}
+	if gotReservation.Status != StatusCheckedIn {
+		t.Fatalf("expected reservation to remain checked in, got %s", gotReservation.Status)
+	}
+}
+
 // TestReservationConfirmChecksScheduledMaintenance ensures a pending reservation
 // cannot become confirmed after a conflicting maintenance order is scheduled.
 func TestReservationConfirmChecksScheduledMaintenance(t *testing.T) {
@@ -484,6 +534,54 @@ func TestMaintenanceStats(t *testing.T) {
 	pending, _ := svc.MaintenancePendingCount()
 	if pending != 2 {
 		t.Fatalf("expected pending count 2, got %d", pending)
+	}
+}
+
+func TestTodayMaintenanceIncludesScheduledWindowAlreadyStarted(t *testing.T) {
+	svc := newTestService(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	dayStart, dayEnd := utcDayWindow()
+	start, _ := time.Parse(time.RFC3339, dayStart)
+	end, _ := time.Parse(time.RFC3339, dayEnd)
+	overlapping, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintRepair,
+		PlannedStart: start.Add(-4 * time.Hour).Format(time.RFC3339),
+		PlannedEnd:   start.Add(4 * time.Hour).Format(time.RFC3339), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create maintenance spanning midnight: %v", err)
+	}
+	if _, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: start.Add(-8 * time.Hour).Format(time.RFC3339),
+		PlannedEnd:   start.Add(-4 * time.Hour).Format(time.RFC3339), Operator: "mgr",
+	}); err != nil {
+		t.Fatalf("create maintenance ending before today: %v", err)
+	}
+	if _, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintDisinfection,
+		PlannedStart: end.Format(time.RFC3339), PlannedEnd: end.Add(2 * time.Hour).Format(time.RFC3339), Operator: "mgr",
+	}); err != nil {
+		t.Fatalf("create maintenance starting tomorrow: %v", err)
+	}
+
+	todayPage, err := svc.TodayMaintenance()
+	if err != nil {
+		t.Fatalf("today maintenance: %v", err)
+	}
+	if todayPage.Total != 1 {
+		t.Fatalf("expected only spanning maintenance today, got %d", todayPage.Total)
+	}
+	items := todayPage.Items.([]*RoomMaintenance)
+	if len(items) != 1 || items[0].ID != overlapping.ID {
+		t.Fatalf("unexpected today maintenance items: %+v", items)
+	}
+	summary, err := svc.MaintenanceSummary()
+	if err != nil {
+		t.Fatalf("maintenance summary: %v", err)
+	}
+	if summary.TodayTotal != 1 || summary.TodayPending != 1 {
+		t.Fatalf("expected spanning scheduled order in today's counts, got %+v", summary)
 	}
 }
 

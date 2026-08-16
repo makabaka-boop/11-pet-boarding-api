@@ -207,13 +207,16 @@ func (svc *Service) maintenanceTransition(id string, fn func(*RoomMaintenance, *
 }
 
 // StartMaintenance moves a scheduled order to in_progress, marks the room as
-// under maintenance and audits the transition. Overlap with confirmed/checked-in
-// reservations is re-checked (a reservation may have been confirmed since the
-// order was scheduled).
+// under maintenance and audits the transition. The room's current occupancy and
+// overlap with confirmed/checked-in reservations are re-checked in the same
+// transaction (a reservation may have changed since the order was scheduled).
 func (svc *Service) StartMaintenance(id string, req MaintenanceActionReq) (*RoomMaintenance, error) {
 	return svc.maintenanceTransition(id, func(cur *RoomMaintenance, tx *sql.Tx) error {
 		if cur.Status != MaintScheduled {
 			return Conflict(fmt.Sprintf("cannot start maintenance in status '%s'", cur.Status))
+		}
+		if err := checkRoomCurrentlyOccupied(tx, cur.RoomID); err != nil {
+			return err
 		}
 		mStart, mEnd, err := parseWindow(cur.PlannedStart, cur.PlannedEnd)
 		if err != nil {
@@ -308,13 +311,15 @@ type MaintenanceSummary struct {
 	TodayPending int64 `json:"today_pending"`
 }
 
-// TodayMaintenance returns maintenance relevant to today: orders planned to
-// start today (not cancelled) plus any order currently in progress.
+// TodayMaintenance returns maintenance relevant to today: non-cancelled orders
+// whose planned window intersects today, plus any order currently in progress.
 func (svc *Service) TodayMaintenance() (*Page, error) {
-	todayStr := today()
+	dayStart, dayEnd := utcDayWindow()
 	rows, err := svc.db.Query(maintenanceSelect+
-		` WHERE m.deleted_at IS NULL AND m.status<>? AND (substr(m.planned_start,1,10)=? OR m.status=?) ORDER BY m.planned_start ASC`,
-		MaintCancelled, todayStr, MaintInProgress)
+		` WHERE m.deleted_at IS NULL AND m.status<>?
+		AND ((datetime(m.planned_start)<datetime(?) AND datetime(m.planned_end)>datetime(?)) OR m.status=?)
+		ORDER BY m.planned_start ASC`,
+		MaintCancelled, dayEnd, dayStart, MaintInProgress)
 	if err != nil {
 		return nil, Errf("today maintenance: %v", err)
 	}
@@ -353,13 +358,15 @@ func (svc *Service) MaintenanceSummary() (*MaintenanceSummary, error) {
 	s.Cancelled = counts[MaintCancelled]
 	s.Total = s.Scheduled + s.InProgress + s.Completed + s.Cancelled
 	s.Pending = s.Scheduled + s.InProgress
-	todayStr := today()
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status<>? AND (substr(planned_start,1,10)=? OR status=?)`,
-		MaintCancelled, todayStr, MaintInProgress).Scan(&s.TodayTotal); err != nil {
+	dayStart, dayEnd := utcDayWindow()
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status<>?
+		AND ((datetime(planned_start)<datetime(?) AND datetime(planned_end)>datetime(?)) OR status=?)`,
+		MaintCancelled, dayEnd, dayStart, MaintInProgress).Scan(&s.TodayTotal); err != nil {
 		return nil, Errf("today maintenance count: %v", err)
 	}
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status IN (?,?) AND (substr(planned_start,1,10)=? OR status=?)`,
-		MaintScheduled, MaintInProgress, todayStr, MaintInProgress).Scan(&s.TodayPending); err != nil {
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status IN (?,?)
+		AND ((datetime(planned_start)<datetime(?) AND datetime(planned_end)>datetime(?)) OR status=?)`,
+		MaintScheduled, MaintInProgress, dayEnd, dayStart, MaintInProgress).Scan(&s.TodayPending); err != nil {
 		return nil, Errf("today pending count: %v", err)
 	}
 	return s, nil
@@ -377,6 +384,36 @@ func (svc *Service) MaintenancePendingCount() (int64, error) {
 }
 
 // ----- validation & overlap helpers -----
+
+func utcDayWindow() (string, string) {
+	start, _ := time.Parse("2006-01-02", today())
+	return start.Format(time.RFC3339), start.AddDate(0, 0, 1).Format(time.RFC3339)
+}
+
+// checkRoomCurrentlyOccupied prevents an early maintenance start from replacing
+// the state of a room that still has a pet checked in.
+func checkRoomCurrentlyOccupied(tx dbExec, roomID string) error {
+	var roomStatus string
+	err := tx.QueryRow(`SELECT status FROM rooms WHERE id=? AND deleted_at IS NULL`, roomID).Scan(&roomStatus)
+	if err == sql.ErrNoRows {
+		return NotFound("room", roomID)
+	}
+	if err != nil {
+		return Errf("lookup room occupancy: %v", err)
+	}
+	if roomStatus == "occupied" {
+		return Conflict("cannot start maintenance while room is occupied: " + roomID)
+	}
+	var checkedIn int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM reservations
+		WHERE room_id=? AND status=? AND deleted_at IS NULL`, roomID, StatusCheckedIn).Scan(&checkedIn); err != nil {
+		return Errf("check room occupancy: %v", err)
+	}
+	if checkedIn > 0 {
+		return Conflict("cannot start maintenance while a pet is checked in to room: " + roomID)
+	}
+	return nil
+}
 
 func validateMaintenance(req MaintenanceReq, svc *Service) error {
 	var fe []FieldError
