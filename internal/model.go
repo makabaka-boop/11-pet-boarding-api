@@ -130,6 +130,51 @@ type AuditLog struct {
 	CreatedAt  string `json:"created_at"`
 }
 
+// ---------- Health credentials ----------
+
+// Health credential types.
+const (
+	HealthVaccine     = "vaccine"      // 疫苗接种
+	HealthDeworming   = "deworming"    // 驱虫
+	HealthHealthCheck = "health_check" // 体检
+)
+
+// Health credential status values.
+const (
+	HealthActive = "active" // 有效
+	HealthVoided = "voided" // 已作废
+)
+
+func validHealthType(t string) bool {
+	switch t {
+	case HealthVaccine, HealthDeworming, HealthHealthCheck:
+		return true
+	}
+	return false
+}
+
+// HealthCredential is a pet's proof of vaccination, deworming or health check.
+// A credential is "active and valid on a date" when status is active, the date
+// falls within [issued_at, expires_at] and the row is not archived.
+type HealthCredential struct {
+	ID            string `json:"id"`
+	PetID         string `json:"pet_id"`
+	Type          string `json:"type"`                     // vaccine | deworming | health_check
+	Number        string `json:"number"`                   // 凭证编号，全局唯一
+	Issuer        string `json:"issuer"`                   // 签发机构
+	AttachmentURL string `json:"attachment_url,omitempty"` // 凭证附件地址（http/https）
+	IssuedAt      string `json:"issued_at"`                // YYYY-MM-DD
+	ExpiresAt     string `json:"expires_at"`               // YYYY-MM-DD
+	Status        string `json:"status"`                   // active | voided
+	Note          string `json:"note,omitempty"`
+	Operator      string `json:"operator,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+	DeletedAt     string `json:"deleted_at,omitempty"`
+	// Joined fields for list responses.
+	PetName string `json:"pet_name,omitempty"`
+}
+
 // ---------- Request DTOs ----------
 
 type CustomerReq struct {
@@ -202,6 +247,23 @@ type CareRecordReq struct {
 	Content    string `json:"content"`
 	RecordedBy string `json:"recorded_by"`
 	RecordedAt string `json:"recorded_at"`
+}
+
+type HealthCredentialReq struct {
+	PetID         string `json:"pet_id"`
+	Type          string `json:"type"`
+	Number        string `json:"number"`
+	Issuer        string `json:"issuer"`         // 签发机构（必填）
+	AttachmentURL string `json:"attachment_url"` // 附件地址（可选，非空时须为 http/https）
+	IssuedAt      string `json:"issued_at"`
+	ExpiresAt     string `json:"expires_at"`
+	Note          string `json:"note"`
+	Operator      string `json:"operator"`
+}
+
+type HealthCredentialVoidReq struct {
+	Reason   string `json:"reason"`
+	Operator string `json:"operator"`
 }
 
 // trimAll is a small helper used by handlers to normalise string input.

@@ -49,6 +49,21 @@ func seedCustomerPet(t *testing.T, svc *Service) (custID, petID, rtID, roomID st
 	return c.ID, p.ID, rtID, roomID
 }
 
+// seedPetHealth issues all three required health credential types for a pet so
+// that a reservation check-in compliance check passes. The validity window
+// covers the typical near-future reservation dates used in tests.
+func seedPetHealth(t *testing.T, svc *Service, petID string) {
+	t.Helper()
+	for _, typ := range []string{HealthVaccine, HealthDeworming, HealthHealthCheck} {
+		if _, err := svc.CreateHealthCredential(HealthCredentialReq{
+			PetID: petID, Type: typ, Number: newID(), Issuer: "市动物医院",
+			IssuedAt: dateDays(-30), ExpiresAt: dateDays(60), Operator: "vet",
+		}); err != nil {
+			t.Fatalf("create health credential %s: %v", typ, err)
+		}
+	}
+}
+
 func TestSeedCreatesRoomTypes(t *testing.T) {
 	svc := newTestService(t)
 	page, _ := svc.ListRoomTypes(RoomTypeFilter{Page: 1, Size: 100})
@@ -93,6 +108,7 @@ func TestReservationDateValidation(t *testing.T) {
 func TestReservationPetOverlap(t *testing.T) {
 	svc := newTestService(t)
 	cust, pet, rt, _ := seedCustomerPet(t, svc)
+	seedPetHealth(t, svc, pet)
 	if _, err := svc.CreateReservation(ReservationReq{
 		CustomerID: cust, PetID: pet, RoomTypeID: rt,
 		CheckInDate: dateDays(2), CheckOutDate: dateDays(5),
@@ -119,9 +135,11 @@ func TestReservationPetOverlap(t *testing.T) {
 func TestReservationRoomOverlap(t *testing.T) {
 	svc := newTestService(t)
 	cust, pet, rt, room := seedCustomerPet(t, svc)
+	seedPetHealth(t, svc, pet)
 	// second pet so pet overlap does not interfere
 	c2, _ := svc.CreateCustomer(CustomerReq{Name: "赵六", Phone: "13700137000"})
 	p2, _ := svc.CreatePet(PetReq{CustomerID: c2.ID, Name: "小白", Breed: "泰迪"})
+	seedPetHealth(t, svc, p2.ID)
 	if _, err := svc.CreateReservation(ReservationReq{
 		CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room,
 		CheckInDate: dateDays(2), CheckOutDate: dateDays(5),
@@ -143,6 +161,7 @@ func TestReservationRoomOverlap(t *testing.T) {
 func TestServiceFullWorkflow(t *testing.T) {
 	svc := newTestService(t)
 	cust, pet, rt, room := seedCustomerPet(t, svc)
+	seedPetHealth(t, svc, pet)
 	r, err := svc.CreateReservation(ReservationReq{
 		CustomerID: cust, PetID: pet, RoomTypeID: rt,
 		CheckInDate: dateDays(1), CheckOutDate: dateDays(3), Operator: "desk",
@@ -187,5 +206,291 @@ func TestServiceFullWorkflow(t *testing.T) {
 	page, _ := svc.InStorePets()
 	if page.Total != 0 {
 		t.Fatalf("expected 0 in-store, got %d", page.Total)
+	}
+}
+
+// TestHealthCredentialCRUD exercises create/get/update/list/void/archive.
+func TestHealthCredentialCRUD(t *testing.T) {
+	svc := newTestService(t)
+	_, pet, _, _ := seedCustomerPet(t, svc)
+
+	hc, err := svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthVaccine, Number: "VAX-2026-001", Issuer: "市动物医院",
+		AttachmentURL: "https://cdn.example.com/vax-2026-001.pdf",
+		IssuedAt:      dateDays(-10), ExpiresAt: dateDays(30), Note: "rabies", Operator: "vet",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if hc.Status != HealthActive {
+		t.Fatalf("expected active status, got %s", hc.Status)
+	}
+	if hc.Issuer != "市动物医院" {
+		t.Fatalf("unexpected issuer: %s", hc.Issuer)
+	}
+	if hc.AttachmentURL != "https://cdn.example.com/vax-2026-001.pdf" {
+		t.Fatalf("unexpected attachment_url: %s", hc.AttachmentURL)
+	}
+
+	// get
+	got, err := svc.GetHealthCredential(hc.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Number != "VAX-2026-001" || got.Issuer != "市动物医院" || got.AttachmentURL != "https://cdn.example.com/vax-2026-001.pdf" {
+		t.Fatalf("unexpected credential: %+v", got)
+	}
+
+	// update note + expiry + issuer + attachment
+	upd, err := svc.UpdateHealthCredential(hc.ID, HealthCredentialReq{
+		PetID: pet, Type: HealthVaccine, Number: "VAX-2026-001", Issuer: "区防疫站",
+		AttachmentURL: "https://cdn.example.com/vax-2026-001-v2.pdf",
+		IssuedAt:      dateDays(-10), ExpiresAt: dateDays(45), Note: "rabies booster", Operator: "vet",
+	})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if upd.Note != "rabies booster" || upd.ExpiresAt != dateDays(45) {
+		t.Fatalf("update did not apply: %+v", upd)
+	}
+	if upd.Issuer != "区防疫站" || upd.AttachmentURL != "https://cdn.example.com/vax-2026-001-v2.pdf" {
+		t.Fatalf("update did not apply issuer/attachment: %+v", upd)
+	}
+
+	// list filter by pet + type
+	p, _ := svc.ListHealthCredentials(HealthCredentialFilter{PetID: pet, Type: HealthVaccine, Page: 1, Size: 10})
+	if p.Total != 1 {
+		t.Fatalf("expected 1 credential, got %d", p.Total)
+	}
+
+	// void requires a reason
+	if _, err := svc.VoidHealthCredential(hc.ID, HealthCredentialVoidReq{Reason: "", Operator: "mgr"}); err == nil {
+		t.Fatal("expected error when void reason missing")
+	}
+	voided, err := svc.VoidHealthCredential(hc.ID, HealthCredentialVoidReq{Reason: "凭证录入错误", Operator: "mgr"})
+	if err != nil {
+		t.Fatalf("void: %v", err)
+	}
+	if voided.Status != HealthVoided {
+		t.Fatalf("expected voided status, got %s", voided.Status)
+	}
+	// voided credential cannot be modified
+	if _, err := svc.UpdateHealthCredential(hc.ID, HealthCredentialReq{Note: "x", Operator: "v"}); err == nil {
+		t.Fatal("expected error modifying voided credential")
+	}
+	// double void -> conflict
+	if _, err := svc.VoidHealthCredential(hc.ID, HealthCredentialVoidReq{Reason: "again", Operator: "mgr"}); err == nil {
+		t.Fatal("expected error double-voiding")
+	}
+
+	// audit log records the void
+	ap, _ := svc.ListAuditLogs("health_credential", hc.ID, 1, 10)
+	if ap.Total == 0 {
+		t.Fatalf("expected void audit entry")
+	}
+
+	// archive soft-deletes
+	if err := svc.ArchiveHealthCredential(hc.ID); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	if _, err := svc.GetHealthCredential(hc.ID); err == nil {
+		t.Fatal("expected not found after archive")
+	}
+}
+
+// TestHealthCredentialUniqueNumber enforces that the same proof number cannot be
+// reused by a different pet (or the same pet) while the original is live.
+func TestHealthCredentialUniqueNumber(t *testing.T) {
+	svc := newTestService(t)
+	_, pet, _, _ := seedCustomerPet(t, svc)
+	c2, _ := svc.CreateCustomer(CustomerReq{Name: "钱七", Phone: "13600136000"})
+	p2, _ := svc.CreatePet(PetReq{CustomerID: c2.ID, Name: "小黑", Breed: "拉布拉多"})
+
+	first, err := svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthVaccine, Number: "DUP-001", Issuer: "市动物医院",
+		IssuedAt: dateDays(-1), ExpiresAt: dateDays(10), Operator: "vet",
+	})
+	if err != nil {
+		t.Fatalf("create first: %v", err)
+	}
+	// same number, different pet -> conflict
+	_, err = svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: p2.ID, Type: HealthDeworming, Number: "DUP-001", Issuer: "市动物医院",
+		IssuedAt: dateDays(-1), ExpiresAt: dateDays(10), Operator: "vet",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict for duplicate number, got %v", err)
+	}
+	// same number, same pet -> still conflict
+	_, err = svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthDeworming, Number: "DUP-001", Issuer: "市动物医院",
+		IssuedAt: dateDays(-1), ExpiresAt: dateDays(10), Operator: "vet",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict for duplicate number on same pet, got %v", err)
+	}
+	// Soft deletion must not release a historical proof number to another pet.
+	if err := svc.ArchiveHealthCredential(first.ID); err != nil {
+		t.Fatalf("archive first credential: %v", err)
+	}
+	_, err = svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: p2.ID, Type: HealthVaccine, Number: "DUP-001", Issuer: "区动物医院",
+		IssuedAt: dateDays(-1), ExpiresAt: dateDays(10), Operator: "vet",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict for archived credential number reuse, got %v", err)
+	}
+}
+
+// TestHealthCredentialValidation covers type/date errors.
+func TestHealthCredentialValidation(t *testing.T) {
+	svc := newTestService(t)
+	_, pet, _, _ := seedCustomerPet(t, svc)
+	// invalid type
+	_, err := svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: "unknown", Number: "X", Issuer: "市动物医院", IssuedAt: dateDays(-1), ExpiresAt: dateDays(1),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40001 {
+		t.Fatalf("expected validation error for bad type, got %v", err)
+	}
+	// expires before issued
+	_, err = svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthVaccine, Number: "Y", Issuer: "市动物医院", IssuedAt: dateDays(5), ExpiresAt: dateDays(1),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40001 {
+		t.Fatalf("expected validation error for dates, got %v", err)
+	}
+	// missing issuer -> validation error
+	_, err = svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthVaccine, Number: "NO-ISSUER", IssuedAt: dateDays(-1), ExpiresAt: dateDays(1),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40001 {
+		t.Fatalf("expected validation error for missing issuer, got %v", err)
+	}
+	// invalid attachment_url -> validation error
+	_, err = svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthVaccine, Number: "BAD-URL", Issuer: "市动物医院", AttachmentURL: "not-a-url",
+		IssuedAt: dateDays(-1), ExpiresAt: dateDays(1),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40001 {
+		t.Fatalf("expected validation error for bad attachment_url, got %v", err)
+	}
+	// missing pet (fields otherwise valid so it reaches the pet lookup)
+	_, err = svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: "nope", Type: HealthVaccine, Number: "Z", Issuer: "市动物医院", IssuedAt: dateDays(-1), ExpiresAt: dateDays(1),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40000 {
+		t.Fatalf("expected bad request for missing pet, got %v", err)
+	}
+}
+
+// TestReservationRequiresHealthCredentials verifies the compliance gate: a pet
+// without all three active credentials on the check-in day cannot create or
+// confirm a reservation, and the outcome is audited.
+func TestReservationRequiresHealthCredentials(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, _ := seedCustomerPet(t, svc)
+	// no credentials yet -> create must be rejected
+	_, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(5), Operator: "desk",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict for missing credentials, got %v", err)
+	}
+	// a health_check_failed audit row should have been written
+	ap, _ := svc.ListAuditLogs("reservation", "", 1, 50)
+	var sawFail bool
+	for _, a := range ap.Items.([]*AuditLog) {
+		if a.Action == "health_check_failed" {
+			sawFail = true
+		}
+	}
+	if !sawFail {
+		t.Fatal("expected a health_check_failed audit entry")
+	}
+
+	// issue only vaccine + deworming -> still missing health_check
+	seedPartial := func(types []string) {
+		for _, typ := range types {
+			svc.CreateHealthCredential(HealthCredentialReq{
+				PetID: pet, Type: typ, Number: typ + "-1", Issuer: "市动物医院",
+				IssuedAt: dateDays(-10), ExpiresAt: dateDays(30), Operator: "vet",
+			})
+		}
+	}
+	seedPartial([]string{HealthVaccine, HealthDeworming})
+	_, err = svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(5), Operator: "desk",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict while health_check missing, got %v", err)
+	}
+
+	// add health_check -> now creation succeeds
+	svc.CreateHealthCredential(HealthCredentialReq{
+		PetID: pet, Type: HealthHealthCheck, Number: "hc-1", Issuer: "市动物医院",
+		IssuedAt: dateDays(-10), ExpiresAt: dateDays(30), Operator: "vet",
+	})
+	r, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(5), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("expected create to succeed, got %v", err)
+	}
+	// confirm also re-checks and passes
+	if _, err := svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("expected confirm to succeed, got %v", err)
+	}
+}
+
+// TestReservationConfirmRevokedCredential verifies that voiding a credential
+// after creation blocks confirmation (the re-check on confirm fails).
+func TestReservationConfirmRevokedCredential(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, _ := seedCustomerPet(t, svc)
+	seedPetHealth(t, svc, pet)
+	r, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(5), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// void the vaccine credential -> confirm must now fail
+	p, _ := svc.ListHealthCredentials(HealthCredentialFilter{PetID: pet, Type: HealthVaccine, Page: 1, Size: 10})
+	vacs := p.Items.([]*HealthCredential)
+	if len(vacs) == 0 {
+		t.Fatal("expected a vaccine credential")
+	}
+	if _, err := svc.VoidHealthCredential(vacs[0].ID, HealthCredentialVoidReq{Reason: "过期", Operator: "mgr"}); err != nil {
+		t.Fatalf("void: %v", err)
+	}
+	_, err = svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected confirm to fail after voiding vaccine, got %v", err)
+	}
+}
+
+// TestHealthCredentialInactiveOnCheckInDate ensures a credential whose validity
+// window does not cover the check-in date does not satisfy compliance.
+func TestHealthCredentialInactiveOnCheckInDate(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, _ := seedCustomerPet(t, svc)
+	// credentials valid only in the past relative to the check-in day
+	for _, typ := range []string{HealthVaccine, HealthDeworming, HealthHealthCheck} {
+		svc.CreateHealthCredential(HealthCredentialReq{
+			PetID: pet, Type: typ, Number: typ + "-past", Issuer: "市动物医院",
+			IssuedAt: dateDays(-60), ExpiresAt: dateDays(-10), Operator: "vet",
+		})
+	}
+	_, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(5), Operator: "desk",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict for expired credentials, got %v", err)
 	}
 }

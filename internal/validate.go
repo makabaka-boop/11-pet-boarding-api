@@ -1,10 +1,21 @@
 package internal
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 )
+
+// isUniqueViolation reports whether err is a SQLite UNIQUE constraint failure.
+// modernc.org/sqlite surfaces these as errors containing "UNIQUE constraint
+// failed:".
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
 
 // phoneRe matches mainland-China mobile numbers (11 digits starting with 1[3-9]).
 // A looser fallback also accepts common landline formats for completeness.
@@ -27,6 +38,16 @@ func parseDate(s string) (time.Time, error) {
 func validDate(s string) bool {
 	_, err := parseDate(s)
 	return err == nil
+}
+
+// validHTTPURL reports whether s is an absolute http or https URL with a host.
+// Used for optional attachment URLs on health credentials.
+func validHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
 }
 
 // datesOverlap reports whether [aIn,aOut) and [bIn,bOut) share any day.

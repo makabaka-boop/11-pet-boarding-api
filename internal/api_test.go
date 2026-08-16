@@ -65,6 +65,15 @@ func TestAPI_FullWorkflow(t *testing.T) {
 	resp = do(t, ts, "POST", "/api/pets", map[string]any{"customer_id": custID, "name": "旺财", "breed": "中华田园犬"})
 	wantStatus(t, resp, 201)
 	petID := data(t, resp)["id"].(string)
+	// issue the three required health credentials so reservation creation passes
+	for _, typ := range []string{"vaccine", "deworming", "health_check"} {
+		resp = do(t, ts, "POST", "/api/health-credentials", map[string]any{
+			"pet_id": petID, "type": typ, "number": typ + "-001", "issuer": "市动物医院",
+			"attachment_url": "https://cdn.example.com/" + typ + ".pdf",
+			"issued_at":      dateDays(-30), "expires_at": dateDays(60), "operator": "vet",
+		})
+		wantStatus(t, resp, 201)
+	}
 	// room type + room
 	resp = do(t, ts, "GET", "/api/room-types?page=1&size=10", nil)
 	rtID := data(t, resp)["items"].([]any)[0].(map[string]any)["id"].(string)
@@ -143,6 +152,7 @@ func TestAPI_FullWorkflow(t *testing.T) {
 func TestAPI_CancelRequiresReason(t *testing.T) {
 	ts, svc := newTestServer(t)
 	cust, pet, rt, _ := seedCustomerPet(t, svc)
+	seedPetHealth(t, svc, pet)
 	r, _ := svc.CreateReservation(ReservationReq{CustomerID: cust, PetID: pet, RoomTypeID: rt, CheckInDate: dateDays(1), CheckOutDate: dateDays(2)})
 	wantStatus(t, do(t, ts, "POST", "/api/reservations/"+r.ID+"/cancel", map[string]any{"reason": "", "operator": "x"}), 400)
 	wantStatus(t, do(t, ts, "POST", "/api/reservations/"+r.ID+"/cancel", map[string]any{"reason": "主人改期", "operator": "x"}), 200)
@@ -177,6 +187,7 @@ func TestAPI_PaginationAndSort(t *testing.T) {
 func TestAPI_ReservationFilters(t *testing.T) {
 	ts, svc := newTestServer(t)
 	cust, pet, rt, _ := seedCustomerPet(t, svc)
+	seedPetHealth(t, svc, pet)
 	svc.CreateReservation(ReservationReq{CustomerID: cust, PetID: pet, RoomTypeID: rt, CheckInDate: dateDays(2), CheckOutDate: dateDays(4)})
 	d := data(t, do(t, ts, "GET", "/api/reservations?customer_id="+cust+"&status=pending", nil))
 	if d["total"].(float64) != 1 {
@@ -187,4 +198,104 @@ func TestAPI_ReservationFilters(t *testing.T) {
 func TestAPI_NotFound(t *testing.T) {
 	ts, _ := newTestServer(t)
 	wantStatus(t, do(t, ts, "GET", "/api/customers/nonexistent", nil), 404)
+}
+
+// TestAPI_HealthCredentials covers the REST surface: create, get, list filter,
+// update, void, duplicate-number conflict and the reservation compliance gate.
+func TestAPI_HealthCredentials(t *testing.T) {
+	ts, _ := newTestServer(t)
+	// customer + pet
+	resp := do(t, ts, "POST", "/api/customers", map[string]any{"name": "孙九", "phone": "13500555000"})
+	wantStatus(t, resp, 201)
+	custID := data(t, resp)["id"].(string)
+	resp = do(t, ts, "POST", "/api/pets", map[string]any{"customer_id": custID, "name": "大黄", "breed": "哈士奇"})
+	wantStatus(t, resp, 201)
+	petID := data(t, resp)["id"].(string)
+
+	// create a vaccine credential
+	resp = do(t, ts, "POST", "/api/health-credentials", map[string]any{
+		"pet_id": petID, "type": "vaccine", "number": "VAX-API-001", "issuer": "市动物医院",
+		"attachment_url": "https://cdn.example.com/vax-api-001.pdf",
+		"issued_at":      dateDays(-5), "expires_at": dateDays(40), "note": "狂犬", "operator": "vet",
+	})
+	wantStatus(t, resp, 201)
+	hc := data(t, resp)
+	hcID := hc["id"].(string)
+	if hc["status"] != "active" {
+		t.Fatalf("expected active, got %v", hc["status"])
+	}
+	if hc["issuer"] != "市动物医院" {
+		t.Fatalf("unexpected issuer: %v", hc["issuer"])
+	}
+	if hc["attachment_url"] != "https://cdn.example.com/vax-api-001.pdf" {
+		t.Fatalf("unexpected attachment_url: %v", hc["attachment_url"])
+	}
+
+	// missing issuer -> 400
+	resp = do(t, ts, "POST", "/api/health-credentials", map[string]any{
+		"pet_id": petID, "type": "deworming", "number": "NO-ISSUER",
+		"issued_at": dateDays(-5), "expires_at": dateDays(40),
+	})
+	wantStatus(t, resp, 400)
+	// invalid attachment_url -> 400
+	resp = do(t, ts, "POST", "/api/health-credentials", map[string]any{
+		"pet_id": petID, "type": "deworming", "number": "BAD-URL", "issuer": "市动物医院",
+		"attachment_url": "ftp://example.com/x.pdf",
+		"issued_at":      dateDays(-5), "expires_at": dateDays(40),
+	})
+	wantStatus(t, resp, 400)
+
+	// duplicate number -> 409
+	resp = do(t, ts, "POST", "/api/health-credentials", map[string]any{
+		"pet_id": petID, "type": "deworming", "number": "VAX-API-001", "issuer": "市动物医院",
+		"issued_at": dateDays(-5), "expires_at": dateDays(40),
+	})
+	wantStatus(t, resp, 409)
+
+	// get
+	resp = do(t, ts, "GET", "/api/health-credentials/"+hcID, nil)
+	wantStatus(t, resp, 200)
+	got := data(t, resp)
+	if got["number"] != "VAX-API-001" || got["issuer"] != "市动物医院" || got["attachment_url"] != "https://cdn.example.com/vax-api-001.pdf" {
+		t.Fatalf("unexpected credential: %v", got)
+	}
+
+	// list filter by pet + type
+	resp = do(t, ts, "GET", "/api/health-credentials?pet_id="+petID+"&type=vaccine", nil)
+	wantStatus(t, resp, 200)
+	if data(t, resp)["total"].(float64) != 1 {
+		t.Fatalf("expected 1 vaccine credential, got %v", data(t, resp)["total"])
+	}
+
+	// update note + issuer + attachment
+	resp = do(t, ts, "PUT", "/api/health-credentials/"+hcID, map[string]any{
+		"pet_id": petID, "type": "vaccine", "number": "VAX-API-001", "issuer": "区防疫站",
+		"attachment_url": "https://cdn.example.com/vax-api-001-v2.pdf",
+		"issued_at":      dateDays(-5), "expires_at": dateDays(60), "note": "狂犬加强", "operator": "vet",
+	})
+	wantStatus(t, resp, 200)
+	upd := data(t, resp)
+	if upd["expires_at"] != dateDays(60) {
+		t.Fatalf("update did not apply: %v", upd["expires_at"])
+	}
+	if upd["issuer"] != "区防疫站" || upd["attachment_url"] != "https://cdn.example.com/vax-api-001-v2.pdf" {
+		t.Fatalf("update did not apply issuer/attachment: %v", upd)
+	}
+
+	// void requires a reason
+	resp = do(t, ts, "POST", "/api/health-credentials/"+hcID+"/void", map[string]any{"reason": "", "operator": "mgr"})
+	wantStatus(t, resp, 400)
+	resp = do(t, ts, "POST", "/api/health-credentials/"+hcID+"/void", map[string]any{"reason": "录入错误", "operator": "mgr"})
+	wantStatus(t, resp, 200)
+	if data(t, resp)["status"] != "voided" {
+		t.Fatalf("expected voided, got %v", data(t, resp)["status"])
+	}
+
+	// reservation without all three credentials -> 409
+	rt := data(t, do(t, ts, "GET", "/api/room-types?page=1&size=10", nil))["items"].([]any)[0].(map[string]any)["id"].(string)
+	resp = do(t, ts, "POST", "/api/reservations", map[string]any{
+		"customer_id": custID, "pet_id": petID, "room_type_id": rt,
+		"check_in_date": dateDays(2), "check_out_date": dateDays(5), "operator": "desk",
+	})
+	wantStatus(t, resp, 409)
 }

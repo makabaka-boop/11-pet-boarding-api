@@ -20,6 +20,14 @@ func (svc *Service) CreateReservation(req ReservationReq) (*Reservation, error) 
 		Status: StatusPending, Notes: trimAll(req.Notes), Operator: trimAll(req.Operator),
 		CreatedAt: now, UpdatedAt: now,
 	}
+	// Health credential compliance: the pet must hold at least one active,
+	// valid vaccine / deworming / health_check credential on the check-in day.
+	// The outcome is audited independently so the record survives rejection.
+	ok, detail := petHealthCompliance(svc.db, r.PetID, r.CheckInDate)
+	svc.auditHealthCheck(r.ID, detail, ok, r.Operator)
+	if !ok {
+		return nil, Conflict(detail)
+	}
 	tx, err := svc.db.Begin()
 	if err != nil {
 		return nil, Errf("begin tx: %v", err)
@@ -234,8 +242,22 @@ func (svc *Service) transitionTx(id string, fn func(*Reservation, *sql.Tx) error
 	return svc.GetReservation(id)
 }
 
-// ConfirmReservation moves a reservation from pending to confirmed.
+// ConfirmReservation moves a reservation from pending to confirmed. The pet's
+// health credential compliance is re-checked on the check-in day and the
+// outcome audited before the transition runs.
 func (svc *Service) ConfirmReservation(id string, req ConfirmReq) (*Reservation, error) {
+	cur, err := svc.GetReservation(id)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status != StatusPending {
+		return nil, Conflict(fmt.Sprintf("cannot confirm reservation in status '%s'", cur.Status))
+	}
+	ok, detail := petHealthCompliance(svc.db, cur.PetID, cur.CheckInDate)
+	svc.auditHealthCheck(cur.ID, detail, ok, req.Operator)
+	if !ok {
+		return nil, Conflict(detail)
+	}
 	return svc.transitionTx(id, func(cur *Reservation, tx *sql.Tx) error {
 		if cur.Status != StatusPending {
 			return Conflict(fmt.Sprintf("cannot confirm reservation in status '%s'", cur.Status))

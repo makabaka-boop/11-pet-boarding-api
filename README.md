@@ -29,7 +29,7 @@
 │   ├── model.go                 # 领域模型与请求 DTO
 │   ├── store.go                 # SQLite 连接、WAL/外键、建表、房型示例数据
 │   ├── errors.go                # 统一错误码与 APIError
-│   ├── validate.go              # 手机号/日期校验、分页/状态归一化
+│   ├── validate.go              # 手机号/日期校验、分页/状态归一化、唯一约束识别
 │   ├── id.go                    # 随机 ID、可空列处理
 │   ├── server.go                # 统一响应结构、结构化日志/恢复中间件
 │   ├── handler.go               # 路由注册与全部 HTTP handler
@@ -38,6 +38,7 @@
 │   ├── service_rooms.go         # 房型/房位业务逻辑
 │   ├── service_reservations.go  # 预约与确认/入住/离店/取消（事务）
 │   ├── service_care.go          # 护理记录与审计日志
+│   ├── service_health_credentials.go # 健康凭证与入住合规校验
 │   ├── service_stats.go         # 统计接口
 │   ├── service_test.go          # 基础单元测试
 │   └── api_test.go              # 关键流程接口测试（httptest）
@@ -143,6 +144,12 @@ go test ./...
 | GET    | `/api/reservations/{id}/care-records`         | 预约的护理记录列表       |
 | GET    | `/api/care-records/{id}`                      | 护理记录详情             |
 | DELETE | `/api/care-records/{id}`                      | 归档护理记录             |
+| POST   | `/api/health-credentials`                     | 新增健康凭证             |
+| GET    | `/api/health-credentials`                     | 分页查询（pet_id,type,status） |
+| GET    | `/api/health-credentials/{id}`                | 凭证详情                 |
+| PUT    | `/api/health-credentials/{id}`                | 修改凭证                 |
+| DELETE | `/api/health-credentials/{id}`                | 归档凭证（编号仍保留）   |
+| POST   | `/api/health-credentials/{id}/void`           | 作废凭证（需填写原因，审计） |
 | GET    | `/api/stats/today-check-ins`                  | 今日入住                 |
 | GET    | `/api/stats/today-check-outs`                 | 今日离店                 |
 | GET    | `/api/stats/in-store`                         | 当前在店宠物             |
@@ -157,8 +164,10 @@ go test ./...
 - **离店**：必须补全实际离店时间与健康备注；房位置回 `available`；已离店不得再变更状态。
 - **取消**：必须填写原因；若处于入住中则同步释放房位。
 - **护理记录**：类型为 feeding/cleaning/medication/observation；记录时间不得晚于当前时间；类型为 medication 时内容不得为空。
+- **健康凭证**：每只宠物可登记 `vaccine`（疫苗）/`deworming`（驱虫）/`health_check`（体检）三类凭证，每条凭证含全局唯一的证明编号 `number`、签发日 `issued_at`、到期日 `expires_at` 与状态 `active`/`voided`。证明编号在全部历史凭证中唯一，归档后也不可被不同宠物复用；作废需填写原因并写审计日志，作废后不可再修改。
+- **入住合规**：创建预约与确认预约时均校验该宠物在入住当天持有 `vaccine`、`deworming`、`health_check` 三类凭证各至少一份且 `active`、`issued_at ≤ 入住日 ≤ expires_at`；校验通过写 `health_check_passed`，不通过写 `health_check_failed` 审计日志（失败审计独立提交，即便预约被拒绝也保留），未通过则拒绝创建/确认。
 - **事务**：预约确认、入住、离店及房位占用变化均在一个数据库事务内完成，配合重叠检查避免重复入住与日期冲突。
-- **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约的状态变化均写入 `audit_logs` 并记录操作者。
+- **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约的状态变化、健康凭证作废均写入 `audit_logs` 并记录操作者。
 - **请求日志**：每条请求输出一条 JSON 结构化日志（method/path/status/duration_ms/request_id/remote）。
 
 ## curl 示例
@@ -186,6 +195,8 @@ curl -s 'http://localhost:8116/api/room-types?page=1&size=10'
 curl -s 'http://localhost:8116/api/rooms?room_type_id=<RT_ID>'
 
 # 创建预约（可指定 room_id）
+# 注意：入住合规要求该宠物在入住日持有 vaccine/deworming/health_check 三类有效凭证，
+# 否则创建将被拒绝（409）并写 health_check_failed 审计日志。
 curl -s -X POST http://localhost:8116/api/reservations \
   -H 'Content-Type: application/json' \
   -d '{
@@ -196,7 +207,7 @@ curl -s -X POST http://localhost:8116/api/reservations \
 # 预约列表组合筛选 + 排序
 curl -s 'http://localhost:8116/api/reservations?customer_id=<CUST_ID>&status=pending&sort=created_at:desc'
 
-# 确认预约
+# 确认预约（再次校验入住日三类健康凭证，未通过则 409 并写 health_check_failed 审计）
 curl -s -X POST http://localhost:8116/api/reservations/<RES_ID>/confirm \
   -H 'Content-Type: application/json' -d '{"operator":"manager"}'
 
@@ -224,14 +235,46 @@ curl -s -X POST http://localhost:8116/api/reservations/<RES_ID>/check-out \
 curl -s -X POST http://localhost:8116/api/reservations/<RES_ID>/cancel \
   -H 'Content-Type: application/json' -d '{"reason":"主人改期","operator":"manager"}'
 
+# 新增健康凭证（疫苗）。number 全局唯一，不可被不同宠物复用。
+# issuer 必填；attachment_url 可选，非空时须为 http/https URL
+curl -s -X POST http://localhost:8116/api/health-credentials \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "pet_id":"<PET_ID>","type":"vaccine","number":"VAX-2026-0001","issuer":"市动物医院",
+    "attachment_url":"https://cdn.example.com/vax-2026-0001.pdf",
+    "issued_at":"2026-08-01","expires_at":"2027-08-01","note":"狂犬疫苗","operator":"vet"
+  }'
+
+# 同样补登 deworming 与 health_check 两类凭证（编号各不相同），覆盖入住日
+
+# 健康凭证分页筛选（按宠物 + 类型）
+curl -s 'http://localhost:8116/api/health-credentials?pet_id=<PET_ID>&type=vaccine'
+
+# 凭证详情
+curl -s http://localhost:8116/api/health-credentials/<HC_ID>
+
+# 修改凭证（延长到期日）
+curl -s -X PUT http://localhost:8116/api/health-credentials/<HC_ID> \
+  -H 'Content-Type: application/json' \
+  -d '{"pet_id":"<PET_ID>","type":"vaccine","number":"VAX-2026-0001","issuer":"区防疫站",
+       "attachment_url":"https://cdn.example.com/vax-2026-0001-v2.pdf",
+       "issued_at":"2026-08-01","expires_at":"2027-09-01","note":"狂犬加强","operator":"vet"}'
+
+# 作废凭证（必须填写原因，写审计日志）
+curl -s -X POST http://localhost:8116/api/health-credentials/<HC_ID>/void \
+  -H 'Content-Type: application/json' -d '{"reason":"录入错误","operator":"manager"}'
+
 # 统计接口
 curl -s http://localhost:8116/api/stats/today-check-ins
 curl -s http://localhost:8116/api/stats/today-check-outs
 curl -s http://localhost:8116/api/stats/in-store
 curl -s 'http://localhost:8116/api/stats/room-utilization?days=7'
 
-# 审计日志
+# 审计日志（预约含 health_check_passed/failed 记录）
 curl -s 'http://localhost:8116/api/audit-logs?entity_type=reservation&entity_id=<RES_ID>'
+
+# 健康凭证作废审计
+curl -s 'http://localhost:8116/api/audit-logs?entity_type=health_credential&entity_id=<HC_ID>'
 
 # 归档（软删除）
 curl -s -X DELETE http://localhost:8116/api/customers/<CUST_ID>

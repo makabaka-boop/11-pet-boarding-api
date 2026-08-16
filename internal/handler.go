@@ -143,6 +143,14 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/care-records/{id}", func(w http.ResponseWriter, r *http.Request) { getHandler(s, w, r, s.GetCareRecord) })
 	mux.HandleFunc("DELETE /api/care-records/{id}", func(w http.ResponseWriter, r *http.Request) { archiveHandler(s, w, r, s.ArchiveCareRecord) })
 
+	// Health credentials
+	mux.HandleFunc("POST /api/health-credentials", func(w http.ResponseWriter, r *http.Request) { createHandler(s, w, r, s.CreateHealthCredential) })
+	mux.HandleFunc("GET /api/health-credentials", h.listHealthCredentials)
+	mux.HandleFunc("GET /api/health-credentials/{id}", func(w http.ResponseWriter, r *http.Request) { getHandler(s, w, r, s.GetHealthCredential) })
+	mux.HandleFunc("PUT /api/health-credentials/{id}", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.UpdateHealthCredential) })
+	mux.HandleFunc("DELETE /api/health-credentials/{id}", func(w http.ResponseWriter, r *http.Request) { archiveHandler(s, w, r, s.ArchiveHealthCredential) })
+	mux.HandleFunc("POST /api/health-credentials/{id}/void", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.VoidHealthCredential) })
+
 	// Stats
 	mux.HandleFunc("GET /api/stats/today-check-ins", h.todayCheckIns)
 	mux.HandleFunc("GET /api/stats/today-check-outs", h.todayCheckOuts)
@@ -215,6 +223,14 @@ func (h *Handler) listCareRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok(w, map[string]any{"items": items, "total": len(items)}, r)
+}
+
+func (h *Handler) listHealthCredentials(w http.ResponseWriter, r *http.Request) {
+	page, err := h.svc.ListHealthCredentials(HealthCredentialFilter{
+		PetID: queryStr(r, "pet_id", ""), Type: queryStr(r, "type", ""), Status: queryStr(r, "status", ""),
+		Page: queryInt(r, "page", 1), Size: queryInt(r, "size", 20),
+	})
+	writePage(w, r, page, err)
 }
 
 func (h *Handler) todayCheckIns(w http.ResponseWriter, r *http.Request) {

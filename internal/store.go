@@ -148,6 +148,24 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   operator TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS health_credentials (
+  id TEXT PRIMARY KEY,
+  pet_id TEXT NOT NULL REFERENCES pets(id),
+  type TEXT NOT NULL,
+  number TEXT NOT NULL,
+  issuer TEXT NOT NULL DEFAULT '',
+  attachment_url TEXT NOT NULL DEFAULT '',
+  issued_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  note TEXT NOT NULL DEFAULT '',
+  operator TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_health_credentials_number ON health_credentials(number);
+CREATE INDEX IF NOT EXISTS idx_health_pet ON health_credentials(pet_id, type, status);
 CREATE INDEX IF NOT EXISTS idx_reservations_pet ON reservations(pet_id, status);
 CREATE INDEX IF NOT EXISTS idx_reservations_room ON reservations(room_id, status);
 CREATE INDEX IF NOT EXISTS idx_reservations_dates ON reservations(check_in_date, check_out_date);
@@ -156,8 +174,57 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id
 `
 
 func (s *Store) migrate() error {
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// CREATE TABLE IF NOT EXISTS only adds columns to brand-new databases; an
+	// existing health_credentials table keeps its original column set. Backfill
+	// any missing columns with an idempotent ALTER so older databases are brought
+	// up to the current schema on startup.
+	for _, c := range []struct{ name, def string }{
+		{"issuer", "TEXT NOT NULL DEFAULT ''"},
+		{"attachment_url", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		exists, err := s.columnExists("health_credentials", c.name)
+		if err != nil {
+			return fmt.Errorf("check column %s: %w", c.name, err)
+		}
+		if !exists {
+			if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE health_credentials ADD COLUMN %s %s", c.name, c.def)); err != nil {
+				return fmt.Errorf("add column %s: %w", c.name, err)
+			}
+		}
+	}
+	// Credential numbers remain reserved even after soft deletion. Recreate the
+	// index so databases created by an earlier migration do not retain a partial
+	// uniqueness rule that excluded archived rows.
+	if _, err := s.db.Exec(`DROP INDEX IF EXISTS uq_health_credentials_number;
+CREATE UNIQUE INDEX uq_health_credentials_number ON health_credentials(number);`); err != nil {
+		return fmt.Errorf("enforce health credential number uniqueness: %w", err)
+	}
+	return nil
+}
+
+// columnExists reports whether the named table has a column with the given name.
+// Used to make ALTER TABLE migrations idempotent across existing databases.
+func (s *Store) columnExists(table, column string) (bool, error) {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // seed inserts a few sample room types (and rooms) the first time the
