@@ -222,6 +222,23 @@ func (svc *Service) StartMaintenance(id string, req MaintenanceActionReq) (*Room
 		if err := checkMaintenanceResvOverlap(tx, cur.RoomID, mStart, mEnd); err != nil {
 			return err
 		}
+		// The planned window may lie after the reservation's stay (so the overlap
+		// check passes), yet staff can start maintenance early while a pet is
+		// still physically checked in. Re-read the room's current status inside
+		// the transaction and refuse if it is occupied, otherwise the room would
+		// be flipped to "maintenance" and left inconsistent with the live
+		// checked-in reservation record.
+		var rStatus string
+		var rDel sql.NullString
+		if err := tx.QueryRow(`SELECT status,deleted_at FROM rooms WHERE id=?`, cur.RoomID).Scan(&rStatus, &rDel); err != nil {
+			return Errf("lookup room for start: %v", err)
+		}
+		if rDel.Valid {
+			return Conflict("room is archived: " + cur.RoomID)
+		}
+		if rStatus == "occupied" {
+			return Conflict("room is currently occupied by a checked-in reservation; cannot start maintenance: " + cur.RoomID)
+		}
 		now := nowTS()
 		if _, err := tx.Exec(`UPDATE room_maintenance SET status=?,updated_at=? WHERE id=?`, MaintInProgress, now, cur.ID); err != nil {
 			return Errf("start maintenance: %v", err)
@@ -308,13 +325,15 @@ type MaintenanceSummary struct {
 	TodayPending int64 `json:"today_pending"`
 }
 
-// TodayMaintenance returns maintenance relevant to today: orders planned to
-// start today (not cancelled) plus any order currently in progress.
+// TodayMaintenance returns maintenance relevant to today: non-cancelled orders
+// whose planned [planned_start, planned_end) window overlaps today, plus any
+// order currently in progress (which is relevant today even if its planned
+// window lies in the future because staff started it early).
 func (svc *Service) TodayMaintenance() (*Page, error) {
-	todayStr := today()
+	todayStart, tomorrowStart := todayBoundsRFC3339()
 	rows, err := svc.db.Query(maintenanceSelect+
-		` WHERE m.deleted_at IS NULL AND m.status<>? AND (substr(m.planned_start,1,10)=? OR m.status=?) ORDER BY m.planned_start ASC`,
-		MaintCancelled, todayStr, MaintInProgress)
+		` WHERE m.deleted_at IS NULL AND m.status<>? AND (m.status=? OR (m.planned_start<? AND m.planned_end>?)) ORDER BY m.planned_start ASC`,
+		MaintCancelled, MaintInProgress, tomorrowStart, todayStart)
 	if err != nil {
 		return nil, Errf("today maintenance: %v", err)
 	}
@@ -353,13 +372,13 @@ func (svc *Service) MaintenanceSummary() (*MaintenanceSummary, error) {
 	s.Cancelled = counts[MaintCancelled]
 	s.Total = s.Scheduled + s.InProgress + s.Completed + s.Cancelled
 	s.Pending = s.Scheduled + s.InProgress
-	todayStr := today()
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status<>? AND (substr(planned_start,1,10)=? OR status=?)`,
-		MaintCancelled, todayStr, MaintInProgress).Scan(&s.TodayTotal); err != nil {
+	todayStart, tomorrowStart := todayBoundsRFC3339()
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status<>? AND (status=? OR (planned_start<? AND planned_end>?))`,
+		MaintCancelled, MaintInProgress, tomorrowStart, todayStart).Scan(&s.TodayTotal); err != nil {
 		return nil, Errf("today maintenance count: %v", err)
 	}
-	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status IN (?,?) AND (substr(planned_start,1,10)=? OR status=?)`,
-		MaintScheduled, MaintInProgress, todayStr, MaintInProgress).Scan(&s.TodayPending); err != nil {
+	if err := svc.db.QueryRow(`SELECT COUNT(*) FROM room_maintenance WHERE deleted_at IS NULL AND status IN (?,?) AND (status=? OR (planned_start<? AND planned_end>?))`,
+		MaintScheduled, MaintInProgress, MaintInProgress, tomorrowStart, todayStart).Scan(&s.TodayPending); err != nil {
 		return nil, Errf("today pending count: %v", err)
 	}
 	return s, nil

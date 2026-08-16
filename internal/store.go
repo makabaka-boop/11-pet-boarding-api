@@ -21,6 +21,16 @@ func dateDays(n int) string {
 	return time.Now().UTC().AddDate(0, 0, n).Format("2006-01-02")
 }
 
+// todayBoundsRFC3339 returns the half-open [today 00:00, tomorrow 00:00) UTC
+// interval as RFC3339 strings. It is used to test whether a maintenance
+// planned window [planned_start, planned_end) overlaps "today": a window
+// overlaps today when planned_start < tomorrow 00:00 AND planned_end > today
+// 00:00. Comparing RFC3339 UTC strings lexicographically is correct because
+// planned_start/planned_end are stored as RFC3339 UTC ("Z") timestamps.
+func todayBoundsRFC3339() (todayStart, tomorrowStart string) {
+	return today() + "T00:00:00Z", dateDays(1) + "T00:00:00Z"
+}
+
 // Store wraps the SQLite database connection and offers data-access methods.
 type Store struct {
 	db *sql.DB

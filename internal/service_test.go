@@ -457,6 +457,128 @@ func TestCheckInChecksScheduledMaintenanceForAssignedRoom(t *testing.T) {
 	}
 }
 
+// TestMaintenanceStartBlockedByOccupiedRoom ensures that starting a scheduled
+// maintenance is refused when the room is currently occupied by a checked-in
+// pet, even though the planned maintenance window lies after the reservation's
+// stay (so the reservation-overlap check passes). Staff starting maintenance
+// early while a pet is still physically present must not clobber the room's
+// occupied state and leave a checked-in reservation pointing at a room now
+// marked maintenance.
+func TestMaintenanceStartBlockedByOccupiedRoom(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	// Reservation covering today..+3, confirmed and checked in -> room occupied.
+	r, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room,
+		CheckInDate: dateDays(0), CheckOutDate: dateDays(3), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("create reservation: %v", err)
+	}
+	if _, err := svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if _, err := svc.CheckInReservation(r.ID, CheckInReq{RoomID: room, Handler: "护理员A", Operator: "mgr"}); err != nil {
+		t.Fatalf("check-in: %v", err)
+	}
+	rm, _ := svc.GetRoom(room)
+	if rm.Status != "occupied" {
+		t.Fatalf("expected room occupied after check-in, got %s", rm.Status)
+	}
+	// Maintenance planned for AFTER the reservation ends -> no overlap with the
+	// stay, so creation succeeds.
+	m, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(4, 8), PlannedEnd: dateRFC(4, 10), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create maintenance after stay: %v", err)
+	}
+	// Starting it early, while the pet is still checked in, must be refused.
+	_, err = svc.StartMaintenance(m.ID, MaintenanceActionReq{Operator: "mgr"})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected conflict starting maintenance on occupied room, got %v", err)
+	}
+	// The room must remain occupied (not clobbered to maintenance).
+	rm, _ = svc.GetRoom(room)
+	if rm.Status != "occupied" {
+		t.Fatalf("expected room still occupied after blocked start, got %s", rm.Status)
+	}
+	// The maintenance order must remain scheduled (not in_progress).
+	got, _ := svc.GetMaintenance(m.ID)
+	if got.Status != MaintScheduled {
+		t.Fatalf("expected maintenance to remain scheduled after blocked start, got %s", got.Status)
+	}
+	// Sanity: after the pet checks out, the room frees up and starting succeeds.
+	if _, err := svc.CheckOutReservation(r.ID, CheckOutReq{HealthNotes: "健康", Operator: "mgr"}); err != nil {
+		t.Fatalf("check-out: %v", err)
+	}
+	if _, err := svc.StartMaintenance(m.ID, MaintenanceActionReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("expected start to succeed after checkout, got %v", err)
+	}
+	rm, _ = svc.GetRoom(room)
+	if rm.Status != "maintenance" {
+		t.Fatalf("expected room maintenance after successful start, got %s", rm.Status)
+	}
+}
+
+// TestMaintenanceTodayIncludesSpanningScheduledOrder ensures that a scheduled
+// maintenance order planned to start on a previous day but whose window still
+// covers today (and has not yet been started) appears in today's maintenance
+// list and today's pending statistics. Previously only planned_start's date was
+// compared against today, so such orders were missed.
+func TestMaintenanceTodayIncludesSpanningScheduledOrder(t *testing.T) {
+	svc := newTestService(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	// Scheduled maintenance planned to start yesterday and end tomorrow: today
+	// lies inside the [planned_start, planned_end) window, but it has not been
+	// started. This must still count as today's maintenance.
+	spanning, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(-1, 8), PlannedEnd: dateRFC(1, 8), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create spanning maintenance: %v", err)
+	}
+	// A second scheduled maintenance planned entirely in the future must NOT
+	// count as today's.
+	future, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintDisinfection,
+		PlannedStart: dateRFC(5, 8), PlannedEnd: dateRFC(5, 10), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create future maintenance: %v", err)
+	}
+
+	// Today's list must include the spanning order and exclude the future one.
+	page, err := svc.TodayMaintenance()
+	if err != nil {
+		t.Fatalf("today maintenance: %v", err)
+	}
+	ids := map[string]bool{}
+	for _, it := range page.Items.([]*RoomMaintenance) {
+		ids[it.ID] = true
+	}
+	if !ids[spanning.ID] {
+		t.Fatalf("spanning scheduled maintenance missing from today's list: %v", ids)
+	}
+	if ids[future.ID] {
+		t.Fatalf("future-only maintenance should not be in today's list: %v", ids)
+	}
+
+	// Today's summary must count only the spanning order.
+	s, err := svc.MaintenanceSummary()
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if s.TodayTotal != 1 {
+		t.Fatalf("expected today_total=1 (spanning only), got %d", s.TodayTotal)
+	}
+	if s.TodayPending != 1 {
+		t.Fatalf("expected today_pending=1 (spanning only), got %d", s.TodayPending)
+	}
+}
+
 func TestMaintenanceStats(t *testing.T) {
 	svc := newTestService(t)
 	_, _, _, room := seedCustomerPet(t, svc)
