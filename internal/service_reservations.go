@@ -243,6 +243,11 @@ func (svc *Service) ConfirmReservation(id string, req ConfirmReq) (*Reservation,
 		if err := checkPetOverlap(tx, cur.PetID, cur.CheckInDate, cur.CheckOutDate, cur.ID); err != nil {
 			return err
 		}
+		if cur.RoomID != "" {
+			if err := checkReservationMaintenanceOverlap(tx, cur.RoomID, cur.CheckInDate, cur.CheckOutDate); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(`UPDATE reservations SET status=?,updated_at=? WHERE id=?`, StatusConfirmed, nowTS(), cur.ID); err != nil {
 			return Errf("confirm: %v", err)
 		}
@@ -284,6 +289,9 @@ func (svc *Service) CheckInReservation(id string, req CheckInReq) (*Reservation,
 		}
 		if rStatus == "maintenance" {
 			return Conflict("room is under maintenance: " + roomID)
+		}
+		if err := checkReservationMaintenanceOverlap(tx, roomID, cur.CheckInDate, cur.CheckOutDate); err != nil {
+			return err
 		}
 		if err := checkRoomOverlap(tx, roomID, cur.CheckInDate, cur.CheckOutDate, cur.ID); err != nil {
 			return err

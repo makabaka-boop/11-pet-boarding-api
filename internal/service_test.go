@@ -3,6 +3,7 @@ package internal
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // newTestService opens a fresh temporary database and returns a Service.
@@ -135,6 +136,354 @@ func TestReservationRoomOverlap(t *testing.T) {
 	})
 	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
 		t.Fatalf("expected room overlap conflict, got %v", err)
+	}
+}
+
+// ----- Maintenance tests (iteration 3) -----
+
+// maintWindow builds an RFC3339 maintenance window for day d, hour h1->h2 (UTC).
+func maintWindow(day int, h1, h2 int) (string, string) {
+	return dateRFC(day, h1), dateRFC(day, h2)
+}
+
+// dateRFC returns an RFC3339 timestamp on the given day offset (relative to
+// today) at the given UTC hour.
+func dateRFC(day, hour int) string {
+	return time.Now().UTC().AddDate(0, 0, day).Add(time.Duration(hour) * time.Hour).Format(time.RFC3339)
+}
+
+func TestMaintenanceCreateValidation(t *testing.T) {
+	svc := newTestService(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	// invalid type
+	_, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: "painting",
+		PlannedStart: dateRFC(2, 8), PlannedEnd: dateRFC(2, 10),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40001 {
+		t.Fatalf("expected validation error for bad type, got %v", err)
+	}
+	// end not after start
+	_, err = svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(2, 10), PlannedEnd: dateRFC(2, 8),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40001 {
+		t.Fatalf("expected validation error for end<=start, got %v", err)
+	}
+	// bad RFC3339
+	_, err = svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: "2026-08-16 08:00", PlannedEnd: dateRFC(2, 10),
+	})
+	if ae, _ := err.(*APIError); ae == nil || ae.Code != 40001 {
+		t.Fatalf("expected validation error for bad rfc3339, got %v", err)
+	}
+}
+
+func TestMaintenanceLifecycle(t *testing.T) {
+	svc := newTestService(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	ps, pe := maintWindow(3, 8, 10)
+	m, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintDisinfection,
+		PlannedStart: ps, PlannedEnd: pe, Assignee: "保洁A", Description: "全面消毒", Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create maintenance: %v", err)
+	}
+	if m.Status != MaintScheduled {
+		t.Fatalf("expected scheduled, got %s", m.Status)
+	}
+	// modify while scheduled is allowed
+	if _, err := svc.UpdateMaintenance(m.ID, MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintRepair, PlannedStart: ps, PlannedEnd: pe,
+		Assignee: "维修B", Operator: "mgr",
+	}); err != nil {
+		t.Fatalf("update maintenance: %v", err)
+	}
+	// start -> room goes maintenance
+	if _, err := svc.StartMaintenance(m.ID, MaintenanceActionReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("start maintenance: %v", err)
+	}
+	rm, _ := svc.GetRoom(room)
+	if rm.Status != "maintenance" {
+		t.Fatalf("expected room maintenance, got %s", rm.Status)
+	}
+	// cannot modify in-progress maintenance
+	if _, err := svc.UpdateMaintenance(m.ID, MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning, PlannedStart: ps, PlannedEnd: pe,
+	}); err == nil {
+		t.Fatal("expected error modifying in-progress maintenance")
+	}
+	// complete -> room released, status completed
+	if _, err := svc.CompleteMaintenance(m.ID, MaintenanceCompleteReq{CompletionNotes: "已完成", Operator: "mgr"}); err != nil {
+		t.Fatalf("complete maintenance: %v", err)
+	}
+	rm, _ = svc.GetRoom(room)
+	if rm.Status != "available" {
+		t.Fatalf("expected room available after complete, got %s", rm.Status)
+	}
+	got, _ := svc.GetMaintenance(m.ID)
+	if got.Status != MaintCompleted || got.CompletionNotes != "已完成" {
+		t.Fatalf("unexpected maintenance state: %+v", got)
+	}
+	// terminal: cannot cancel a completed order
+	if _, err := svc.CancelMaintenance(m.ID, MaintenanceCancelReq{Operator: "mgr"}); err == nil {
+		t.Fatal("expected error cancelling completed maintenance")
+	}
+}
+
+func TestMaintenanceCancelReleasesRoom(t *testing.T) {
+	svc := newTestService(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	ps, pe := maintWindow(3, 8, 10)
+	m, _ := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning, PlannedStart: ps, PlannedEnd: pe, Operator: "mgr",
+	})
+	if _, err := svc.StartMaintenance(m.ID, MaintenanceActionReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := svc.CancelMaintenance(m.ID, MaintenanceCancelReq{CompletionNotes: "改期", Operator: "mgr"}); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	rm, _ := svc.GetRoom(room)
+	if rm.Status != "available" {
+		t.Fatalf("expected room available after cancel, got %s", rm.Status)
+	}
+}
+
+func TestMaintenanceKeepsRoomWhenAnotherInProgress(t *testing.T) {
+	svc := newTestService(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	// two non-overlapping maintenance orders on the same room
+	m1, _ := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(3, 8), PlannedEnd: dateRFC(3, 9), Operator: "mgr",
+	})
+	m2, _ := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintDisinfection,
+		PlannedStart: dateRFC(4, 8), PlannedEnd: dateRFC(4, 9), Operator: "mgr",
+	})
+	if _, err := svc.StartMaintenance(m1.ID, MaintenanceActionReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("start m1: %v", err)
+	}
+	if _, err := svc.StartMaintenance(m2.ID, MaintenanceActionReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("start m2: %v", err)
+	}
+	// completing m1 must NOT release the room: m2 is still in progress
+	if _, err := svc.CompleteMaintenance(m1.ID, MaintenanceCompleteReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("complete m1: %v", err)
+	}
+	rm, _ := svc.GetRoom(room)
+	if rm.Status != "maintenance" {
+		t.Fatalf("expected room still maintenance (m2 active), got %s", rm.Status)
+	}
+	// completing m2 now releases the room
+	if _, err := svc.CompleteMaintenance(m2.ID, MaintenanceCompleteReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("complete m2: %v", err)
+	}
+	rm, _ = svc.GetRoom(room)
+	if rm.Status != "available" {
+		t.Fatalf("expected room available after m2 completes, got %s", rm.Status)
+	}
+}
+
+// TestMaintenanceOverlapWithReservation verifies the maintenance window must not
+// overlap a confirmed/checked-in reservation for the room.
+func TestMaintenanceOverlapWithReservation(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	// reservation 09..+3 (relative days), confirmed
+	r, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(4), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("create reservation: %v", err)
+	}
+	if _, err := svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	// maintenance on day 3 (inside the stay) -> conflict
+	_, err = svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(3, 8), PlannedEnd: dateRFC(3, 10), Operator: "mgr",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected overlap conflict, got %v", err)
+	}
+	// maintenance on day 5 (after checkout day) -> allowed
+	m, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(5, 8), PlannedEnd: dateRFC(5, 10), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("expected non-overlap to succeed, got %v", err)
+	}
+	if m.Status != MaintScheduled {
+		t.Fatalf("expected scheduled, got %s", m.Status)
+	}
+}
+
+// TestMaintenanceBlocksCheckIn ensures a room that is currently under
+// maintenance (in_progress) cannot be checked into.
+func TestMaintenanceBlocksCheckIn(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	// maintenance window in the near future; no reservation exists yet so it
+	// can be created and started cleanly.
+	m, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintRepair,
+		PlannedStart: dateRFC(3, 8), PlannedEnd: dateRFC(3, 18), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create maintenance: %v", err)
+	}
+	if _, err := svc.StartMaintenance(m.ID, MaintenanceActionReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("start maintenance: %v", err)
+	}
+	// room is now in maintenance -> a reservation whose stay lies AFTER the
+	// maintenance window still cannot check in because the room is in the
+	// maintenance state.
+	r, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room,
+		CheckInDate: dateDays(5), CheckOutDate: dateDays(7), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("create reservation: %v", err)
+	}
+	if _, err := svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	_, err = svc.CheckInReservation(r.ID, CheckInReq{RoomID: room, Handler: "护理员A", Operator: "mgr"})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected check-in conflict for maintenance room, got %v", err)
+	}
+	// complete the maintenance -> room available -> check-in now succeeds
+	if _, err := svc.CompleteMaintenance(m.ID, MaintenanceCompleteReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("complete maintenance: %v", err)
+	}
+	if _, err := svc.CheckInReservation(r.ID, CheckInReq{RoomID: room, Handler: "护理员A", Operator: "mgr"}); err != nil {
+		t.Fatalf("check-in after maintenance complete: %v", err)
+	}
+}
+
+// TestMaintenanceStartBlockedByCheckedInReservation ensures starting a
+// maintenance that overlaps an already checked-in reservation is rejected.
+func TestMaintenanceStartBlockedByCheckedInReservation(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	// reservation day 2..5, fully confirmed+checked-in before maintenance exists
+	r, _ := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(5), Operator: "desk",
+	})
+	svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"})
+	if _, err := svc.CheckInReservation(r.ID, CheckInReq{RoomID: room, Handler: "护理员A", Operator: "mgr"}); err != nil {
+		t.Fatalf("check-in: %v", err)
+	}
+	// creating maintenance inside the stay is blocked (checked-in overlaps)
+	_, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(3, 8), PlannedEnd: dateRFC(3, 10), Operator: "mgr",
+	})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected overlap conflict with checked-in reservation, got %v", err)
+	}
+}
+
+// TestReservationConfirmChecksScheduledMaintenance ensures a pending reservation
+// cannot become confirmed after a conflicting maintenance order is scheduled.
+func TestReservationConfirmChecksScheduledMaintenance(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	// schedule maintenance for day 3 (no reservation yet)
+	m, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(3, 8), PlannedEnd: dateRFC(3, 10), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create maintenance: %v", err)
+	}
+	// now create a pending reservation whose stay covers day 3
+	r, _ := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(4), Operator: "desk",
+	})
+	// Confirmation must reject the overlap before conflicting active records form.
+	_, err = svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected confirm conflict due to scheduled maintenance, got %v", err)
+	}
+	// The maintenance remains scheduled and the reservation remains pending.
+	got, _ := svc.GetMaintenance(m.ID)
+	if got.Status != MaintScheduled {
+		t.Fatalf("expected maintenance to remain scheduled, got %s", got.Status)
+	}
+	rm, _ := svc.GetRoom(room)
+	if rm.Status != "available" {
+		t.Fatalf("expected room still available, got %s", rm.Status)
+	}
+	res, _ := svc.GetReservation(r.ID)
+	if res.Status != StatusPending {
+		t.Fatalf("expected reservation to remain pending, got %s", res.Status)
+	}
+}
+
+func TestCheckInChecksScheduledMaintenanceForAssignedRoom(t *testing.T) {
+	svc := newTestService(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	_, err := svc.CreateMaintenance(MaintenanceReq{
+		RoomID: room, MaintenanceType: MaintCleaning,
+		PlannedStart: dateRFC(3, 8), PlannedEnd: dateRFC(3, 10), Operator: "mgr",
+	})
+	if err != nil {
+		t.Fatalf("create maintenance: %v", err)
+	}
+	r, err := svc.CreateReservation(ReservationReq{
+		CustomerID: cust, PetID: pet, RoomTypeID: rt,
+		CheckInDate: dateDays(2), CheckOutDate: dateDays(4), Operator: "desk",
+	})
+	if err != nil {
+		t.Fatalf("create reservation: %v", err)
+	}
+	if _, err := svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"}); err != nil {
+		t.Fatalf("confirm unassigned reservation: %v", err)
+	}
+	_, err = svc.CheckInReservation(r.ID, CheckInReq{RoomID: room, Handler: "护理员A", Operator: "mgr"})
+	if ae, ok := err.(*APIError); !ok || ae.Code != 40900 {
+		t.Fatalf("expected check-in conflict due to scheduled maintenance, got %v", err)
+	}
+}
+
+func TestMaintenanceStats(t *testing.T) {
+	svc := newTestService(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	// one scheduled, one in-progress, one completed, one cancelled
+	m1, _ := svc.CreateMaintenance(MaintenanceReq{RoomID: room, MaintenanceType: MaintCleaning, PlannedStart: dateRFC(5, 8), PlannedEnd: dateRFC(5, 9), Operator: "mgr"})
+	m2, _ := svc.CreateMaintenance(MaintenanceReq{RoomID: room, MaintenanceType: MaintCleaning, PlannedStart: dateRFC(6, 8), PlannedEnd: dateRFC(6, 9), Operator: "mgr"})
+	m3, _ := svc.CreateMaintenance(MaintenanceReq{RoomID: room, MaintenanceType: MaintCleaning, PlannedStart: dateRFC(7, 8), PlannedEnd: dateRFC(7, 9), Operator: "mgr"})
+	m4, _ := svc.CreateMaintenance(MaintenanceReq{RoomID: room, MaintenanceType: MaintCleaning, PlannedStart: dateRFC(8, 8), PlannedEnd: dateRFC(8, 9), Operator: "mgr"})
+	_ = m1
+	svc.StartMaintenance(m2.ID, MaintenanceActionReq{Operator: "mgr"})
+	svc.StartMaintenance(m3.ID, MaintenanceActionReq{Operator: "mgr"})
+	svc.CompleteMaintenance(m3.ID, MaintenanceCompleteReq{Operator: "mgr"})
+	svc.CancelMaintenance(m4.ID, MaintenanceCancelReq{Operator: "mgr"})
+
+	s, err := svc.MaintenanceSummary()
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if s.Scheduled != 1 || s.InProgress != 1 || s.Completed != 1 || s.Cancelled != 1 {
+		t.Fatalf("unexpected counts: %+v", s)
+	}
+	if s.Pending != 2 { // scheduled + in_progress
+		t.Fatalf("expected pending=2, got %d", s.Pending)
+	}
+	pending, _ := svc.MaintenancePendingCount()
+	if pending != 2 {
+		t.Fatalf("expected pending count 2, got %d", pending)
 	}
 }
 

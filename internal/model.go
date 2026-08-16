@@ -130,6 +130,51 @@ type AuditLog struct {
 	CreatedAt  string `json:"created_at"`
 }
 
+// Room maintenance order status values.
+const (
+	MaintScheduled  = "scheduled"
+	MaintInProgress = "in_progress"
+	MaintCompleted  = "completed"
+	MaintCancelled  = "cancelled"
+)
+
+// Maintenance types.
+const (
+	MaintCleaning     = "cleaning"
+	MaintDisinfection = "disinfection"
+	MaintRepair       = "repair"
+)
+
+func validMaintenanceType(t string) bool {
+	switch t {
+	case MaintCleaning, MaintDisinfection, MaintRepair:
+		return true
+	}
+	return false
+}
+
+// RoomMaintenance is a maintenance work order against a single room. It reserves
+// the room for a [planned_start, planned_end) window and drives the room's
+// maintenance status while in progress.
+type RoomMaintenance struct {
+	ID              string `json:"id"`
+	RoomID          string `json:"room_id"`
+	MaintenanceType string `json:"maintenance_type"`
+	PlannedStart    string `json:"planned_start"`
+	PlannedEnd      string `json:"planned_end"`
+	Assignee        string `json:"assignee,omitempty"`
+	Description     string `json:"description,omitempty"`
+	Status          string `json:"status"`
+	CompletionNotes string `json:"completion_notes,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+	DeletedAt       string `json:"deleted_at,omitempty"`
+	// Joined fields for list/detail responses.
+	RoomName     string `json:"room_name,omitempty"`
+	RoomTypeID   string `json:"room_type_id,omitempty"`
+	RoomTypeName string `json:"room_type_name,omitempty"`
+}
+
 // ---------- Request DTOs ----------
 
 type CustomerReq struct {
@@ -202,6 +247,35 @@ type CareRecordReq struct {
 	Content    string `json:"content"`
 	RecordedBy string `json:"recorded_by"`
 	RecordedAt string `json:"recorded_at"`
+}
+
+// MaintenanceReq is the create/update body for a room maintenance order.
+// Operator is not persisted on the order itself; it is only used for audit.
+type MaintenanceReq struct {
+	RoomID          string `json:"room_id"`
+	MaintenanceType string `json:"maintenance_type"`
+	PlannedStart    string `json:"planned_start"`
+	PlannedEnd      string `json:"planned_end"`
+	Assignee        string `json:"assignee"`
+	Description     string `json:"description"`
+	Operator        string `json:"operator"`
+}
+
+// MaintenanceActionReq is the minimal body for start (operator only).
+type MaintenanceActionReq struct {
+	Operator string `json:"operator"`
+}
+
+// MaintenanceCompleteReq is the body for completing an in-progress order.
+type MaintenanceCompleteReq struct {
+	CompletionNotes string `json:"completion_notes"`
+	Operator        string `json:"operator"`
+}
+
+// MaintenanceCancelReq is the body for cancelling an order.
+type MaintenanceCancelReq struct {
+	CompletionNotes string `json:"completion_notes"`
+	Operator        string `json:"operator"`
 }
 
 // trimAll is a small helper used by handlers to normalise string input.

@@ -148,11 +148,28 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   operator TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS room_maintenance (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  maintenance_type TEXT NOT NULL,
+  planned_start TEXT NOT NULL,
+  planned_end TEXT NOT NULL,
+  assignee TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'scheduled',
+  completion_notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_reservations_pet ON reservations(pet_id, status);
 CREATE INDEX IF NOT EXISTS idx_reservations_room ON reservations(room_id, status);
 CREATE INDEX IF NOT EXISTS idx_reservations_dates ON reservations(check_in_date, check_out_date);
 CREATE INDEX IF NOT EXISTS idx_care_res ON care_records(reservation_id);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_maint_room ON room_maintenance(room_id, status);
+CREATE INDEX IF NOT EXISTS idx_maint_dates ON room_maintenance(planned_start, planned_end);
+CREATE INDEX IF NOT EXISTS idx_maint_status ON room_maintenance(status, planned_start);
 `
 
 func (s *Store) migrate() error {

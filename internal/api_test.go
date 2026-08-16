@@ -188,3 +188,167 @@ func TestAPI_NotFound(t *testing.T) {
 	ts, _ := newTestServer(t)
 	wantStatus(t, do(t, ts, "GET", "/api/customers/nonexistent", nil), 404)
 }
+
+// ----- Maintenance API tests (iteration 3) -----
+
+func TestAPI_MaintenanceFullWorkflow(t *testing.T) {
+	ts, _ := newTestServer(t)
+	// resolve a seeded room
+	resp := do(t, ts, "GET", "/api/room-types?page=1&size=10", nil)
+	rtID := data(t, resp)["items"].([]any)[0].(map[string]any)["id"].(string)
+	resp = do(t, ts, "GET", "/api/rooms?room_type_id="+rtID, nil)
+	roomID := data(t, resp)["items"].([]any)[0].(map[string]any)["id"].(string)
+
+	// create maintenance (scheduled)
+	resp = do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"room_id": roomID, "maintenance_type": "disinfection",
+		"planned_start": dateRFC(3, 8), "planned_end": dateRFC(3, 10),
+		"assignee": "保洁A", "description": "全面消毒", "operator": "mgr",
+	})
+	wantStatus(t, resp, 201)
+	m := data(t, resp)
+	if m["status"] != "scheduled" {
+		t.Fatalf("expected scheduled, got %v", m["status"])
+	}
+	mID := m["id"].(string)
+
+	// detail
+	resp = do(t, ts, "GET", "/api/room-maintenance/"+mID, nil)
+	wantStatus(t, resp, 200)
+	if data(t, resp)["id"] != mID {
+		t.Fatalf("detail id mismatch")
+	}
+
+	// modify (still scheduled) — change type to repair
+	resp = do(t, ts, "PUT", "/api/room-maintenance/"+mID, map[string]any{
+		"room_id": roomID, "maintenance_type": "repair",
+		"planned_start": dateRFC(3, 8), "planned_end": dateRFC(3, 10),
+		"assignee": "维修B", "operator": "mgr",
+	})
+	wantStatus(t, resp, 200)
+	if data(t, resp)["maintenance_type"] != "repair" {
+		t.Fatalf("expected repair, got %v", data(t, resp)["maintenance_type"])
+	}
+
+	// start -> room maintenance
+	resp = do(t, ts, "POST", "/api/room-maintenance/"+mID+"/start", map[string]any{"operator": "mgr"})
+	wantStatus(t, resp, 200)
+	if data(t, resp)["status"] != "in_progress" {
+		t.Fatalf("expected in_progress, got %v", data(t, resp)["status"])
+	}
+	rm := data(t, do(t, ts, "GET", "/api/rooms/"+roomID, nil))
+	if rm["status"] != "maintenance" {
+		t.Fatalf("expected room maintenance, got %v", rm["status"])
+	}
+
+	// cannot modify in-progress maintenance
+	wantStatus(t, do(t, ts, "PUT", "/api/room-maintenance/"+mID, map[string]any{
+		"room_id": roomID, "maintenance_type": "cleaning",
+		"planned_start": dateRFC(3, 8), "planned_end": dateRFC(3, 10),
+	}), 409)
+
+	// complete -> room released
+	resp = do(t, ts, "POST", "/api/room-maintenance/"+mID+"/complete", map[string]any{
+		"completion_notes": "已完成", "operator": "mgr",
+	})
+	wantStatus(t, resp, 200)
+	if data(t, resp)["status"] != "completed" {
+		t.Fatalf("expected completed, got %v", data(t, resp)["status"])
+	}
+	rm = data(t, do(t, ts, "GET", "/api/rooms/"+roomID, nil))
+	if rm["status"] != "available" {
+		t.Fatalf("expected room available after complete, got %v", rm["status"])
+	}
+
+	// terminal: cannot cancel completed
+	wantStatus(t, do(t, ts, "POST", "/api/room-maintenance/"+mID+"/cancel", map[string]any{"operator": "mgr"}), 409)
+
+	// audit logs recorded for the maintenance order
+	resp = do(t, ts, "GET", "/api/audit-logs?entity_type=room_maintenance&entity_id="+mID, nil)
+	if data(t, resp)["total"].(float64) < 3 {
+		t.Fatalf("expected >=3 audit entries, got %v", data(t, resp)["total"])
+	}
+}
+
+func TestAPI_MaintenanceValidationErrors(t *testing.T) {
+	ts, _ := newTestServer(t)
+	resp := do(t, ts, "GET", "/api/room-types?page=1&size=10", nil)
+	rtID := data(t, resp)["items"].([]any)[0].(map[string]any)["id"].(string)
+	resp = do(t, ts, "GET", "/api/rooms?room_type_id="+rtID, nil)
+	roomID := data(t, resp)["items"].([]any)[0].(map[string]any)["id"].(string)
+
+	// bad maintenance type -> 400
+	wantStatus(t, do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"room_id": roomID, "maintenance_type": "painting",
+		"planned_start": dateRFC(2, 8), "planned_end": dateRFC(2, 10),
+	}), 400)
+	// end not after start -> 400
+	wantStatus(t, do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"room_id": roomID, "maintenance_type": "cleaning",
+		"planned_start": dateRFC(2, 10), "planned_end": dateRFC(2, 8),
+	}), 400)
+	// missing room -> 400
+	wantStatus(t, do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"maintenance_type": "cleaning",
+		"planned_start":    dateRFC(2, 8), "planned_end": dateRFC(2, 10),
+	}), 400)
+	// nonexistent maintenance -> 404
+	wantStatus(t, do(t, ts, "GET", "/api/room-maintenance/nonexistent", nil), 404)
+}
+
+func TestAPI_MaintenanceOverlapWithReservation(t *testing.T) {
+	ts, svc := newTestServer(t)
+	cust, pet, rt, room := seedCustomerPet(t, svc)
+	// confirmed reservation on day 2..4
+	r, _ := svc.CreateReservation(ReservationReq{CustomerID: cust, PetID: pet, RoomTypeID: rt, RoomID: room, CheckInDate: dateDays(2), CheckOutDate: dateDays(4)})
+	svc.ConfirmReservation(r.ID, ConfirmReq{Operator: "mgr"})
+	// maintenance inside the stay -> 409
+	wantStatus(t, do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"room_id": room, "maintenance_type": "cleaning",
+		"planned_start": dateRFC(3, 8), "planned_end": dateRFC(3, 10),
+		"operator": "mgr",
+	}), 409)
+	// maintenance after the stay -> 201
+	wantStatus(t, do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"room_id": room, "maintenance_type": "cleaning",
+		"planned_start": dateRFC(5, 8), "planned_end": dateRFC(5, 10),
+		"operator": "mgr",
+	}), 201)
+}
+
+func TestAPI_MaintenanceListAndStats(t *testing.T) {
+	ts, svc := newTestServer(t)
+	_, _, _, room := seedCustomerPet(t, svc)
+	// create two maintenance orders
+	do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"room_id": room, "maintenance_type": "cleaning",
+		"planned_start": dateRFC(5, 8), "planned_end": dateRFC(5, 9), "operator": "mgr",
+	})
+	m2 := data(t, do(t, ts, "POST", "/api/room-maintenance", map[string]any{
+		"room_id": room, "maintenance_type": "repair",
+		"planned_start": dateRFC(6, 8), "planned_end": dateRFC(6, 9), "operator": "mgr",
+	}))
+	// list with type filter
+	d := data(t, do(t, ts, "GET", "/api/room-maintenance?maintenance_type=repair", nil))
+	if d["total"].(float64) != 1 {
+		t.Fatalf("expected 1 repair, got %v", d["total"])
+	}
+	// list all for room
+	d = data(t, do(t, ts, "GET", "/api/room-maintenance?room_id="+room, nil))
+	if d["total"].(float64) != 2 {
+		t.Fatalf("expected 2 for room, got %v", d["total"])
+	}
+	// start one and check summary
+	do(t, ts, "POST", "/api/room-maintenance/"+m2["id"].(string)+"/start", map[string]any{"operator": "mgr"})
+	d = data(t, do(t, ts, "GET", "/api/stats/maintenance-summary", nil))
+	if d["pending"].(float64) != 2 { // 1 scheduled + 1 in_progress
+		t.Fatalf("expected pending=2, got %v", d["pending"])
+	}
+	if d["in_progress"].(float64) != 1 {
+		t.Fatalf("expected in_progress=1, got %v", d["in_progress"])
+	}
+	d = data(t, do(t, ts, "GET", "/api/stats/maintenance-pending", nil))
+	if d["pending"].(float64) != 2 {
+		t.Fatalf("expected pending count 2, got %v", d["pending"])
+	}
+}

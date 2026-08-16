@@ -38,6 +38,7 @@
 │   ├── service_rooms.go         # 房型/房位业务逻辑
 │   ├── service_reservations.go  # 预约与确认/入住/离店/取消（事务）
 │   ├── service_care.go          # 护理记录与审计日志
+│   ├── service_maintenance.go  # 房位维护单与重叠校验（事务）
 │   ├── service_stats.go         # 统计接口
 │   ├── service_test.go          # 基础单元测试
 │   └── api_test.go              # 关键流程接口测试（httptest）
@@ -147,6 +148,16 @@ go test ./...
 | GET    | `/api/stats/today-check-outs`                 | 今日离店                 |
 | GET    | `/api/stats/in-store`                         | 当前在店宠物             |
 | GET    | `/api/stats/room-utilization?days=7`          | 近七日房位利用率         |
+| GET    | `/api/stats/today-maintenance`               | 今日维护列表             |
+| GET    | `/api/stats/maintenance-summary`              | 维护统计（各状态计数+待完成+今日） |
+| GET    | `/api/stats/maintenance-pending`              | 待完成维护数量           |
+| POST   | `/api/room-maintenance`                       | 新增房位维护单           |
+| GET    | `/api/room-maintenance`                       | 分页筛选（room_id,status,maintenance_type,assignee,date,sort） |
+| GET    | `/api/room-maintenance/{id}`                  | 维护单详情               |
+| PUT    | `/api/room-maintenance/{id}`                  | 修改（仅 scheduled 可改） |
+| POST   | `/api/room-maintenance/{id}/start`            | 开始维护                 |
+| POST   | `/api/room-maintenance/{id}/complete`         | 完成维护                 |
+| POST   | `/api/room-maintenance/{id}/cancel`           | 取消维护                 |
 | GET    | `/api/audit-logs`                             | 审计日志（entity_type,entity_id） |
 
 ## 业务规则说明
@@ -158,7 +169,16 @@ go test ./...
 - **取消**：必须填写原因；若处于入住中则同步释放房位。
 - **护理记录**：类型为 feeding/cleaning/medication/observation；记录时间不得晚于当前时间；类型为 medication 时内容不得为空。
 - **事务**：预约确认、入住、离店及房位占用变化均在一个数据库事务内完成，配合重叠检查避免重复入住与日期冲突。
-- **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约的状态变化均写入 `audit_logs` 并记录操作者。
+- **房位维护单**：基于现有房型/房位创建维护单，字段 `room_id`、`maintenance_type`（cleaning/disinfection/repair）、`planned_start`、`planned_end`、`assignee`、`description`、`status`、`completion_notes`；状态机 `scheduled`（待开始）→ `in_progress`（进行中）→ `completed`（已完成），任意非终态可 `cancelled`（取消）。
+  - 时间使用 RFC3339，`planned_end` 必须晚于 `planned_start`。
+  - 维护时间段不得与该房位 `confirmed` 或 `checked_in` 预约重叠（按入住日到离店日区间判断，离店日为离店当天、房间当日可用）。
+  - 开始维护：在单个事务内将维护单置 `in_progress`、房位置 `maintenance` 并写 `audit_logs`；开始前重新校验与预约的重叠。
+  - 预约确认及入住分配房位时也会反向校验 `scheduled`/`in_progress` 维护安排，防止先建维护单后确认预约形成重叠。
+  - 完成或取消：在事务内更新维护单、记录审计，并恢复房位 `available`；但若该房位仍有其他进行中的维护则保持 `maintenance`，且不影响未来 `scheduled` 维护安排。
+  - 修改维护单仅在 `scheduled` 时允许，需重新校验重叠；`in_progress` 与终态不可改。
+  - 处于维护中（房位 `status=maintenance`）的房位不能办理入住；维护开始前会重新校验与 `confirmed`/`checked_in` 预约的重叠，确保维护进行期间不与在店宠物冲突。
+  - 新增今日维护列表、维护统计与待完成数量统计接口。
+- **软删除与审计**：所有业务表使用 `deleted_at` 软删除，预约与护理历史长期保留；预约与维护单的状态变化均写入 `audit_logs` 并记录操作者。
 - **请求日志**：每条请求输出一条 JSON 结构化日志（method/path/status/duration_ms/request_id/remote）。
 
 ## curl 示例
@@ -232,6 +252,55 @@ curl -s 'http://localhost:8116/api/stats/room-utilization?days=7'
 
 # 审计日志
 curl -s 'http://localhost:8116/api/audit-logs?entity_type=reservation&entity_id=<RES_ID>'
+
+# ---------- 房位维护单（迭代三） ----------
+
+# 新增维护单（room_id 替换为已有房位；时间使用 RFC3339）
+curl -s -X POST http://localhost:8116/api/room-maintenance \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "room_id":"<ROOM_ID>","maintenance_type":"disinfection",
+    "planned_start":"2026-09-10T08:00:00Z","planned_end":"2026-09-10T10:00:00Z",
+    "assignee":"保洁A","description":"全面消毒","operator":"manager"
+  }'
+
+# 维护单详情
+curl -s http://localhost:8116/api/room-maintenance/<MAINT_ID>
+
+# 分页筛选（按房位 + 状态 + 类型）
+curl -s 'http://localhost:8116/api/room-maintenance?room_id=<ROOM_ID>&status=scheduled&maintenance_type=cleaning&sort=planned_start:asc'
+
+# 修改维护单（仅 scheduled 可改，需重新校验重叠）
+curl -s -X PUT http://localhost:8116/api/room-maintenance/<MAINT_ID> \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "room_id":"<ROOM_ID>","maintenance_type":"repair",
+    "planned_start":"2026-09-10T08:00:00Z","planned_end":"2026-09-10T12:00:00Z",
+    "assignee":"维修B","operator":"manager"
+  }'
+
+# 开始维护（事务：维护单 in_progress + 房位 maintenance + 审计）
+curl -s -X POST http://localhost:8116/api/room-maintenance/<MAINT_ID>/start \
+  -H 'Content-Type: application/json' -d '{"operator":"manager"}'
+
+# 完成维护（事务：更新维护单 + 审计 + 恢复房位 available）
+curl -s -X POST http://localhost:8116/api/room-maintenance/<MAINT_ID>/complete \
+  -H 'Content-Type: application/json' \
+  -d '{"completion_notes":"已完成消毒","operator":"manager"}'
+
+# 取消维护（scheduled/in_progress 可取消；in_progress 会恢复房位）
+curl -s -X POST http://localhost:8116/api/room-maintenance/<MAINT_ID>/cancel \
+  -H 'Content-Type: application/json' \
+  -d '{"completion_notes":"改期","operator":"manager"}'
+
+# 今日维护列表
+curl -s http://localhost:8116/api/stats/today-maintenance
+
+# 维护统计（含各状态计数、待完成数量、今日数量）
+curl -s http://localhost:8116/api/stats/maintenance-summary
+
+# 待完成维护数量
+curl -s http://localhost:8116/api/stats/maintenance-pending
 
 # 归档（软删除）
 curl -s -X DELETE http://localhost:8116/api/customers/<CUST_ID>

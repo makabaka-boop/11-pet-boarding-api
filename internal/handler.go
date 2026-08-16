@@ -143,11 +143,23 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/care-records/{id}", func(w http.ResponseWriter, r *http.Request) { getHandler(s, w, r, s.GetCareRecord) })
 	mux.HandleFunc("DELETE /api/care-records/{id}", func(w http.ResponseWriter, r *http.Request) { archiveHandler(s, w, r, s.ArchiveCareRecord) })
 
+	// Room maintenance orders
+	mux.HandleFunc("POST /api/room-maintenance", func(w http.ResponseWriter, r *http.Request) { createHandler(s, w, r, s.CreateMaintenance) })
+	mux.HandleFunc("GET /api/room-maintenance", h.listMaintenance)
+	mux.HandleFunc("GET /api/room-maintenance/{id}", func(w http.ResponseWriter, r *http.Request) { getHandler(s, w, r, s.GetMaintenance) })
+	mux.HandleFunc("PUT /api/room-maintenance/{id}", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.UpdateMaintenance) })
+	mux.HandleFunc("POST /api/room-maintenance/{id}/start", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.StartMaintenance) })
+	mux.HandleFunc("POST /api/room-maintenance/{id}/complete", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.CompleteMaintenance) })
+	mux.HandleFunc("POST /api/room-maintenance/{id}/cancel", func(w http.ResponseWriter, r *http.Request) { updateHandler(s, w, r, s.CancelMaintenance) })
+
 	// Stats
 	mux.HandleFunc("GET /api/stats/today-check-ins", h.todayCheckIns)
 	mux.HandleFunc("GET /api/stats/today-check-outs", h.todayCheckOuts)
 	mux.HandleFunc("GET /api/stats/in-store", h.inStorePets)
 	mux.HandleFunc("GET /api/stats/room-utilization", h.roomUtilization)
+	mux.HandleFunc("GET /api/stats/today-maintenance", h.todayMaintenance)
+	mux.HandleFunc("GET /api/stats/maintenance-summary", h.maintenanceSummary)
+	mux.HandleFunc("GET /api/stats/maintenance-pending", h.maintenancePending)
 
 	// Audit
 	mux.HandleFunc("GET /api/audit-logs", h.listAuditLogs)
@@ -244,6 +256,43 @@ func (h *Handler) roomUtilization(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listAuditLogs(w http.ResponseWriter, r *http.Request) {
 	page, err := h.svc.ListAuditLogs(queryStr(r, "entity_type", ""), queryStr(r, "entity_id", ""), queryInt(r, "page", 1), queryInt(r, "size", 20))
 	writePage(w, r, page, err)
+}
+
+func (h *Handler) listMaintenance(w http.ResponseWriter, r *http.Request) {
+	page, err := h.svc.ListMaintenance(MaintenanceFilter{
+		RoomID:          queryStr(r, "room_id", ""),
+		Status:          queryStr(r, "status", ""),
+		MaintenanceType: queryStr(r, "maintenance_type", ""),
+		Assignee:        queryStr(r, "assignee", ""),
+		Date:            queryStr(r, "date", ""),
+		Sort:            queryStr(r, "sort", "created_at:desc"),
+		Page:            queryInt(r, "page", 1),
+		Size:            queryInt(r, "size", 20),
+	})
+	writePage(w, r, page, err)
+}
+
+func (h *Handler) todayMaintenance(w http.ResponseWriter, r *http.Request) {
+	page, err := h.svc.TodayMaintenance()
+	writePage(w, r, page, err)
+}
+
+func (h *Handler) maintenanceSummary(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.MaintenanceSummary()
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	ok(w, res, r)
+}
+
+func (h *Handler) maintenancePending(w http.ResponseWriter, r *http.Request) {
+	n, err := h.svc.MaintenancePendingCount()
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	ok(w, map[string]any{"pending": n}, r)
 }
 
 func writePage(w http.ResponseWriter, r *http.Request, page *Page, err error) {
